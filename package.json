@@ -1,0 +1,41 @@
+{
+  "name": "dental-reception",
+  "version": "1.0.0",
+  "description": "AI-powered dental reception system PoC",
+  "scripts": {
+    "dev": "nodemon --exec tsx src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:seed": "tsx src/db/seed.ts",
+    "db:studio": "drizzle-kit studio"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@deepgram/sdk": "^4.11.3",
+    "@elevenlabs/elevenlabs-js": "^2.36.0",
+    "@openrouter/ai-sdk-provider": "^2.2.3",
+    "@paralleldrive/cuid2": "^3.3.0",
+    "ai": "^6.0.97",
+    "better-sqlite3": "^12.6.2",
+    "dotenv": "^17.3.1",
+    "drizzle-orm": "^0.45.1",
+    "express": "^5.2.1",
+    "pino": "^10.3.1",
+    "pino-pretty": "^13.1.3",
+    "twilio": "^5.12.2",
+    "ws": "^8.19.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/express": "^5.0.6",
+    "@types/node": "^25.3.0",
+    "@types/ws": "^8.18.1",
+    "drizzle-kit": "^0.31.9",
+    "nodemon": "^3.1.14",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
+}
