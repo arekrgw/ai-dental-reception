@@ -21,9 +21,36 @@ createStreamHandler(httpServer, { sttService, ttsService, aiAgent })
 
 httpServer.listen(env.PORT, () => {
   logger.info(`Server running on http://localhost:${env.PORT}`)
+  logger.info(`Input mode: ${env.INPUT_MODE}`)
   logger.info('Health check available at GET /health')
-  logger.info('Twilio voice webhook at POST /twilio/voice')
-  logger.info('Twilio media stream at WSS /twilio/stream')
+  if (env.INPUT_MODE === 'twilio') {
+    logger.info('Twilio voice webhook at POST /twilio/voice')
+    logger.info('Twilio media stream at WSS /twilio/stream')
+  } else {
+    logger.info('Local stream at WSS /local/stream')
+    logger.info('Run "npm run local" in another terminal to start a call')
+  }
+})
+
+// Graceful shutdown — close the server so the port is freed on crash/signal
+function shutdown(reason: string) {
+  logger.info({ reason }, 'Shutting down server...')
+  httpServer.close(() => {
+    logger.info('Server closed')
+    process.exit(reason === 'uncaughtException' ? 1 : 0)
+  })
+  // Force exit if close hangs
+  setTimeout(() => process.exit(1), 3000).unref()
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'))
+process.on('SIGTERM', () => shutdown('SIGTERM'))
+process.on('uncaughtException', (err) => {
+  logger.fatal({ err }, 'Uncaught exception')
+  shutdown('uncaughtException')
+})
+process.on('unhandledRejection', (reason) => {
+  logger.error({ reason }, 'Unhandled rejection')
 })
 
 export { httpServer }

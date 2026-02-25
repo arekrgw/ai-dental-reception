@@ -1,80 +1,93 @@
 import {
   createClient,
   LiveTranscriptionEvents,
-  type ListenLiveClient,
-} from '@deepgram/sdk'
-import { env } from '../config/env'
-import { logger } from '../utils/logger'
-import type { ISTTService, ISTTStream } from './stt.interface'
+} from "@deepgram/sdk";
+import { env } from "../config/env";
+import { logger } from "../utils/logger";
+import type { ISTTService, ISTTStream } from "./stt.interface";
 
 export class DeepgramSTTService implements ISTTService {
-  private readonly client = createClient(env.DEEPGRAM_API_KEY)
+  private readonly client = createClient(env.DEEPGRAM_API_KEY);
 
   createStream(callbacks: {
-    onSpeechStarted: () => void
-    onFinalTranscript: (text: string) => void
-    onError: (err: Error) => void
+    onSpeechStarted: () => void;
+    onFinalTranscript: (text: string) => void;
+    onError: (err: Error) => void;
   }): ISTTStream {
     const connection = this.client.listen.live({
-      model: 'nova-2',
-      language: 'pl',
-      encoding: 'mulaw',
+      model: "nova-3",
+      language: "pl",
+      encoding: "mulaw",
       sample_rate: 8000,
       channels: 1,
       punctuate: true,
       interim_results: true,
-      utterance_end_ms: 1000,
+      utterance_end_ms: 1500,
       vad_events: true,
-      endpointing: 300,
-    })
+      endpointing: 600,
+    });
 
-    let lastTranscript = ''
+    let lastTranscript = "";
+    let audioChunkCount = 0;
 
     connection.on(LiveTranscriptionEvents.Open, () => {
-      logger.debug('Deepgram STT connection opened')
-    })
+      logger.info("Deepgram STT connection opened");
+    });
 
     connection.on(LiveTranscriptionEvents.Transcript, (data: any) => {
-      const transcript = data.channel?.alternatives?.[0]?.transcript
-      if (!transcript) return
+      const transcript = data.channel?.alternatives?.[0]?.transcript;
+      const confidence = data.channel?.alternatives?.[0]?.confidence;
+      if (!transcript) return;
 
       if (data.is_final) {
-        lastTranscript = transcript
-        logger.debug({ transcript }, 'Final transcript received')
-        callbacks.onFinalTranscript(transcript)
+        lastTranscript = transcript;
+        logger.info(
+          { transcript, confidence, audioChunksProcessed: audioChunkCount },
+          "Deepgram final transcript",
+        );
+        audioChunkCount = 0;
+        callbacks.onFinalTranscript(transcript);
       }
-    })
+    });
 
     connection.on(LiveTranscriptionEvents.SpeechStarted, () => {
-      logger.debug('Deepgram SpeechStarted (VAD)')
-      callbacks.onSpeechStarted()
-    })
+      logger.info("Deepgram VAD: speech started");
+      callbacks.onSpeechStarted();
+    });
 
     connection.on(LiveTranscriptionEvents.UtteranceEnd, () => {
-      // Fallback: if no final transcript was received, use last transcript
-      logger.debug('Deepgram UtteranceEnd')
-    })
+      logger.info(
+        { lastTranscript },
+        "Deepgram utterance end (silence detected)",
+      );
+    });
 
     connection.on(LiveTranscriptionEvents.Error, (error: any) => {
-      logger.error({ error }, 'Deepgram STT error')
+      logger.error({ error }, "Deepgram STT error");
       callbacks.onError(
         error instanceof Error ? error : new Error(String(error)),
-      )
-    })
+      );
+    });
 
     connection.on(LiveTranscriptionEvents.Close, () => {
-      logger.debug('Deepgram STT connection closed')
-    })
+      logger.info("Deepgram STT connection closed");
+    });
 
     return {
       sendAudio(chunk: Buffer): void {
         if (connection.getReadyState() === 1) {
-          connection.send(new Uint8Array(chunk).buffer)
+          audioChunkCount++;
+          connection.send(new Uint8Array(chunk).buffer);
+        }
+      },
+      keepAlive(): void {
+        if (connection.getReadyState() === 1) {
+          connection.keepAlive();
         }
       },
       close(): void {
-        connection.requestClose()
+        connection.requestClose();
       },
-    }
+    };
   }
 }

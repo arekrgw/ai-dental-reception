@@ -70,7 +70,7 @@ export function createStreamHandler(
   httpServer.on('upgrade', (request, socket, head) => {
     const pathname = request.url?.split('?')[0]
 
-    if (pathname === '/twilio/stream') {
+    if (pathname === '/twilio/stream' || pathname === '/local/stream') {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request)
       })
@@ -79,8 +79,10 @@ export function createStreamHandler(
     }
   })
 
-  wss.on('connection', (ws) => {
-    logger.info('Twilio WebSocket connected')
+  wss.on('connection', (ws, request) => {
+    const isLocal = request.url?.startsWith('/local/')
+    const source = isLocal ? 'local' : 'twilio'
+    logger.info({ source }, 'WebSocket connected')
 
     let callSid: string | null = null
     let streamSid: string | null = null
@@ -92,7 +94,7 @@ export function createStreamHandler(
 
       switch (message.event) {
         case 'connected':
-          logger.debug('Twilio stream connected (protocol handshake)')
+          logger.debug(`${source} stream connected (protocol handshake)`)
           break
 
         case 'start': {
@@ -104,7 +106,7 @@ export function createStreamHandler(
 
           logger.info(
             { callSid, streamSid, callerPhone },
-            'Twilio stream started',
+            `${source} stream started`,
           )
 
           const session = sessionManager.create(
@@ -116,37 +118,23 @@ export function createStreamHandler(
           // Create STT stream with event handlers
           sttStream = sttService.createStream({
             onSpeechStarted: () => {
-              if (bargeInManager.getState() === 'SPEAKING') {
-                const interrupted =
-                  bargeInManager.handleVoiceActivityDetected()
-                if (interrupted && streamSid) {
-                  // Flush Twilio's audio buffer immediately
-                  ws.send(
-                    JSON.stringify(
-                      bargeInManager.getTwilioClearMessage(streamSid),
-                    ),
-                  )
-                  session.bargeInCount++
-                  logger.info(
-                    { callSid, bargeInCount: session.bargeInCount },
-                    'Barge-in: cleared Twilio audio buffer',
-                  )
-                }
-              }
+              // Barge-in disabled for now
+              logger.debug({ callSid, state: bargeInManager.getState() }, 'Speech started (barge-in disabled)')
             },
 
             onFinalTranscript: async (transcript: string) => {
               if (bargeInManager.getState() !== 'LISTENING') {
-                logger.debug(
-                  { state: bargeInManager.getState() },
-                  'Ignoring transcript, not in LISTENING state',
+                logger.info(
+                  { callSid, state: bargeInManager.getState(), transcript },
+                  'Ignoring transcript — not in LISTENING state',
                 )
                 return
               }
 
               if (!transcript.trim()) return
 
-              logger.info({ callSid, transcript }, 'Processing transcript')
+              const turnStart = Date.now()
+              logger.info({ callSid, transcript }, 'Turn started — processing transcript')
               bargeInManager.setState('PROCESSING')
 
               const responseText = await aiAgent.processTranscript(
@@ -154,10 +142,16 @@ export function createStreamHandler(
                 transcript,
               )
 
+              const aiDoneMs = Date.now() - turnStart
+              logger.info(
+                { callSid, aiDoneMs, responseLength: responseText.length },
+                'AI done — starting TTS',
+              )
+
               if (!streamSid) return
 
               const abortController = bargeInManager.startSpeaking(() => {
-                logger.debug('TTS interrupted by barge-in')
+                logger.info({ callSid }, 'TTS interrupted by barge-in')
               })
 
               try {
@@ -168,12 +162,14 @@ export function createStreamHandler(
                   abortController.signal,
                 )
 
+                const turnMs = Date.now() - turnStart
                 // Only switch back to LISTENING if not aborted (barge-in already switches state)
                 if (!abortController.signal.aborted) {
                   bargeInManager.setState('LISTENING')
+                  logger.info({ callSid, turnMs }, 'Turn completed — back to LISTENING')
                 }
               } catch (error) {
-                logger.error({ error }, 'TTS streaming failed')
+                logger.error({ error, callSid }, 'TTS streaming failed')
                 bargeInManager.setState('LISTENING')
               }
             },
@@ -197,7 +193,7 @@ export function createStreamHandler(
         }
 
         case 'stop': {
-          logger.info({ callSid, streamSid }, 'Twilio stream stopped')
+          logger.info({ callSid, streamSid }, `${source} stream stopped`)
 
           if (sttStream) {
             sttStream.close()
@@ -211,13 +207,13 @@ export function createStreamHandler(
         }
 
         case 'mark':
-          logger.debug({ name: message.mark.name }, 'Twilio mark received')
+          logger.debug({ name: message.mark.name }, `${source} mark received`)
           break
 
         default:
           logger.warn(
             { event: (message as any).event },
-            'Unknown Twilio event',
+            `Unknown ${source} event`,
           )
       }
     })
@@ -225,7 +221,7 @@ export function createStreamHandler(
     ws.on('close', (code, reason) => {
       logger.info(
         { callSid, code, reason: reason.toString() },
-        'Twilio WebSocket closed',
+        `${source} WebSocket closed`,
       )
 
       if (sttStream) {
@@ -239,7 +235,7 @@ export function createStreamHandler(
     })
 
     ws.on('error', (error) => {
-      logger.error({ callSid, error }, 'Twilio WebSocket error')
+      logger.error({ callSid, error }, `${source} WebSocket error`)
     })
   })
 }

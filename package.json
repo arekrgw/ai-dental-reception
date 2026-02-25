@@ -9,7 +9,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:seed": "tsx src/db/seed.ts",
-    "db:studio": "drizzle-kit studio"
+    "db:studio": "drizzle-kit studio",
+    "local": "tsx src/local-client.ts"
   },
   "license": "ISC",
   "dependencies": {
@@ -33,8 +34,10 @@
     "@types/express": "^5.0.6",
     "@types/node": "^25.3.0",
     "@types/ws": "^8.18.1",
+    "alawmulaw": "^6.0.0",
     "drizzle-kit": "^0.31.9",
     "nodemon": "^3.1.14",
+    "speaker": "^0.5.5",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
   }

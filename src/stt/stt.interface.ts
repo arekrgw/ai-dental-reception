@@ -8,5 +8,7 @@ export interface ISTTService {
 
 export interface ISTTStream {
   sendAudio(chunk: Buffer): void
+  /** Send a keepAlive ping to prevent the connection from timing out during silence */
+  keepAlive(): void
   close(): void
 }

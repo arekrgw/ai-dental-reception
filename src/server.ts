@@ -2,7 +2,7 @@ import express from 'express'
 import { db } from './db/client'
 import { logger } from './utils/logger'
 import { sql } from 'drizzle-orm'
-import { twilioRouter } from './telephony/twilio.controller'
+import { env } from './config/env'
 import { adminRouter } from './admin/admin.controller'
 
 const app = express()
@@ -10,8 +10,11 @@ const app = express()
 app.use(express.json())
 app.use(express.urlencoded({ extended: false }))
 
-// Twilio routes
-app.use(twilioRouter)
+// Twilio routes (only in twilio mode — avoids loading twilio SDK when not needed)
+if (env.INPUT_MODE === 'twilio') {
+  const { twilioRouter } = require('./telephony/twilio.controller')
+  app.use(twilioRouter)
+}
 
 // Admin routes
 app.use(adminRouter)
