@@ -53,32 +53,6 @@ type TwilioMessage =
   | TwilioStopMessage
   | { event: 'mark'; mark: { name: string }; streamSid: string }
 
-// ---------------------------------------------------------------------------
-// μ-law (G.711) audio-level VAD helpers
-// Decodes a single μ-law byte to a signed 16-bit PCM sample value.
-// ---------------------------------------------------------------------------
-function decodeMulawSample(byte: number): number {
-  byte = ~byte & 0xff
-  const sign = byte & 0x80 ? -1 : 1
-  const exp = (byte >> 4) & 0x07
-  const mantissa = byte & 0x0f
-  return sign * (((1 << (exp + 5)) | (mantissa << (exp + 1))) - 0x84)
-}
-
-/** Compute RMS energy of a μ-law encoded buffer (0 = silence, ~32767 = max). */
-function getMulawRMS(buffer: Buffer): number {
-  let sumSq = 0
-  for (let i = 0; i < buffer.length; i++)
-    sumSq += decodeMulawSample(buffer[i]) ** 2
-  return Math.sqrt(sumSq / buffer.length)
-}
-
-/** RMS threshold for voice activity. Typical speech: 1000–5000; silence: 50–150. */
-const VAD_RMS_THRESHOLD = 300
-/** Number of consecutive loud frames required before triggering barge-in (~60ms at 20ms/frame). */
-const VAD_REQUIRED_FRAMES = 3
-
-// ---------------------------------------------------------------------------
 
 const sessionManager = new SessionManager()
 
@@ -140,9 +114,6 @@ export function createStreamHandler(
     let pendingMarkName: string | null = null
     let onMarkReceived: (() => void) | null = null
 
-    // Audio-level VAD: consecutive loud-frame counter for debouncing noise.
-    let voiceFrameCount = 0
-
     ws.on('message', (data) => {
       const message = JSON.parse(data.toString()) as TwilioMessage
 
@@ -172,28 +143,23 @@ export function createStreamHandler(
           // Define STT callbacks as a named object so onFinalTranscript can re-invoke itself
           const sttCallbacks = {
             onSpeechStarted: () => {
-              if (!env.BARGE_IN_ENABLED) {
-                logger.debug(
-                  { callSid, state: bargeInManager.getState() },
-                  'Speech started (barge-in disabled)',
-                )
-                return
-              }
+              logger.debug(
+                { callSid, state: bargeInManager.getState() },
+                'STT speech started event',
+              )
+            },
+
+            onInterimTranscript: (transcript: string) => {
+              if (!env.BARGE_IN_ENABLED) return
+              if (bargeInManager.getState() !== 'SPEAKING') return
 
               const bargedIn = bargeInManager.handleVoiceActivityDetected()
               if (bargedIn && streamSid) {
-                // Cancel pending mark — barge-in already transitioned to LISTENING
                 pendingMarkName = null
                 onMarkReceived = null
-
-                // Flush Twilio's/client's audio buffer to stop playback immediately
-                const clearMsg = bargeInManager.getTwilioClearMessage(streamSid)
                 if (ws.readyState === ws.OPEN) {
-                  ws.send(JSON.stringify(clearMsg))
-                  logger.info(
-                    { callSid, streamSid },
-                    'Sent clear message (barge-in via STT)',
-                  )
+                  ws.send(JSON.stringify(bargeInManager.getTwilioClearMessage(streamSid)))
+                  logger.info({ callSid, transcript }, 'Barge-in via interim transcript')
                 }
               }
             },
@@ -328,34 +294,6 @@ export function createStreamHandler(
 
         case 'media': {
           const audioChunk = base64Decode(message.media.payload)
-
-          // Audio-level barge-in: detect voice energy directly from μ-law bytes.
-          // Fires at ~60ms (3 consecutive 20ms frames above threshold) — faster than
-          // waiting for STT onSpeechStarted (~150ms latency). Provider-agnostic.
-          if (env.BARGE_IN_ENABLED && bargeInManager.getState() === 'SPEAKING') {
-            if (getMulawRMS(audioChunk) > VAD_RMS_THRESHOLD) {
-              voiceFrameCount++
-              if (voiceFrameCount >= VAD_REQUIRED_FRAMES && streamSid) {
-                voiceFrameCount = 0
-                const bargedIn = bargeInManager.handleVoiceActivityDetected()
-                if (bargedIn) {
-                  // Cancel pending mark — barge-in already transitioned to LISTENING
-                  pendingMarkName = null
-                  onMarkReceived = null
-                  ws.send(
-                    JSON.stringify(bargeInManager.getTwilioClearMessage(streamSid)),
-                  )
-                  logger.info({ callSid }, 'Audio-level barge-in triggered')
-                }
-              }
-            } else {
-              voiceFrameCount = 0 // reset on silence frame
-            }
-          } else {
-            voiceFrameCount = 0 // reset when not in SPEAKING state
-          }
-
-          // Forward audio to STT provider
           if (sttStream) {
             sttStream.sendAudio(audioChunk)
           }

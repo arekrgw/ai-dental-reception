@@ -1,6 +1,7 @@
 export interface ISTTService {
   createStream(callbacks: {
     onSpeechStarted: () => void
+    onInterimTranscript: (text: string) => void
     onFinalTranscript: (text: string) => void
     onError: (err: Error) => void
   }): ISTTStream

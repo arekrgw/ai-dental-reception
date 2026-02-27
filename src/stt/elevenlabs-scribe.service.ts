@@ -18,6 +18,7 @@ export class ElevenLabsScribeSTTService implements ISTTService {
 
   createStream(callbacks: {
     onSpeechStarted: () => void;
+    onInterimTranscript: (text: string) => void;
     onFinalTranscript: (text: string) => void;
     onError: (err: Error) => void;
   }): ISTTStream {
@@ -43,9 +44,12 @@ export class ElevenLabsScribeSTTService implements ISTTService {
         });
 
         conn.on(RealtimeEvents.PARTIAL_TRANSCRIPT, (data) => {
-          if (!hasSpeechStarted && data.text && data.text.trim().length > 0) {
-            hasSpeechStarted = true;
-            callbacks.onSpeechStarted();
+          if (data.text && data.text.trim().length > 0) {
+            if (!hasSpeechStarted) {
+              hasSpeechStarted = true;
+              callbacks.onSpeechStarted();
+            }
+            callbacks.onInterimTranscript(data.text);
           }
         });
 

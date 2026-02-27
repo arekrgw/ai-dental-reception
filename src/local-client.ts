@@ -299,32 +299,3 @@ connect()
 process.on('SIGINT', () => { cleanup(); process.exit(0) })
 process.on('SIGTERM', () => { cleanup(); process.exit(0) })
 
-// --- Keyboard barge-in (local testing convenience) ---
-// Press Space or Enter to immediately trigger barge-in:
-//   injects 3 frames of max-amplitude μ-law audio, which trips the server's
-//   audio-level VAD (VAD_REQUIRED_FRAMES consecutive loud frames → barge-in).
-if (process.stdin.isTTY) {
-  process.stdin.setRawMode(true)
-  process.stdin.resume()
-  process.stdin.on('data', (key: Buffer) => {
-    if (key[0] === 3) { cleanup(); process.exit(0) } // Ctrl+C
-    if ((key[0] === 32 || key[0] === 13) && ws?.readyState === WebSocket.OPEN) {
-      // 0x00 in μ-law = maximum amplitude sample
-      const trigger = Buffer.alloc(480, 0x00) // 3 × 160-byte frames = 60ms
-      for (let i = 0; i < 3; i++) {
-        ws.send(JSON.stringify({
-          event: 'media',
-          media: {
-            track: 'inbound',
-            chunk: String(Date.now()),
-            timestamp: String(Date.now()),
-            payload: trigger.subarray(i * 160, (i + 1) * 160).toString('base64'),
-          },
-          streamSid,
-        }))
-      }
-      console.log('[barge-in] keyboard triggered')
-    }
-  })
-  console.log('Controls: [SPACE/ENTER] barge-in | [CTRL+C] quit')
-}
