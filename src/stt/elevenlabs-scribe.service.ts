@@ -44,6 +44,7 @@ export class ElevenLabsScribeSTTService implements ISTTService {
         });
 
         conn.on(RealtimeEvents.PARTIAL_TRANSCRIPT, (data) => {
+          logger.debug({ text: data.text }, "ElevenLabs partial transcript");
           if (data.text && data.text.trim().length > 0) {
             if (!hasSpeechStarted) {
               hasSpeechStarted = true;
@@ -61,6 +62,10 @@ export class ElevenLabsScribeSTTService implements ISTTService {
               "ElevenLabs Scribe final transcript",
             );
             callbacks.onFinalTranscript(text);
+          } else {
+            logger.debug(
+              "ElevenLabs committed empty transcript (VAD without speech)",
+            );
           }
           hasSpeechStarted = false;
         });

@@ -54,6 +54,9 @@ type TwilioMessage =
   | { event: 'mark'; mark: { name: string }; streamSid: string }
 
 
+/** How long (ms) the bot waits in LISTENING with no user speech before prompting them. */
+const SILENCE_TIMEOUT_MS = 10_000
+
 const sessionManager = new SessionManager()
 
 function annotateInterruptedResponse(
@@ -114,6 +117,13 @@ export function createStreamHandler(
     let pendingMarkName: string | null = null
     let onMarkReceived: (() => void) | null = null
 
+    // Silence timeout: fires if the bot is in LISTENING state for too long without
+    // receiving any user speech. Triggers a gentle "are you still there?" AI prompt.
+    let silenceTimer: ReturnType<typeof setTimeout> | null = null
+    function clearSilenceTimer(): void {
+      if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null }
+    }
+
     ws.on('message', (data) => {
       const message = JSON.parse(data.toString()) as TwilioMessage
 
@@ -150,8 +160,13 @@ export function createStreamHandler(
             },
 
             onInterimTranscript: (transcript: string) => {
-              if (!env.BARGE_IN_ENABLED) return
-              if (bargeInManager.getState() !== 'SPEAKING') return
+              // When the user is speaking in LISTENING state, reset the silence countdown.
+              if (bargeInManager.getState() === 'LISTENING') {
+                startSilenceTimer()
+                return
+              }
+
+              if (!env.BARGE_IN_ENABLED || bargeInManager.getState() !== 'SPEAKING') return
 
               const bargedIn = bargeInManager.handleVoiceActivityDetected()
               if (bargedIn && streamSid) {
@@ -165,6 +180,7 @@ export function createStreamHandler(
             },
 
             onFinalTranscript: async (transcript: string) => {
+              clearSilenceTimer()
               if (!transcript.trim()) return
 
               // If not in LISTENING state, buffer instead of discarding
@@ -234,6 +250,7 @@ export function createStreamHandler(
                   pendingMarkName = markName
                   onMarkReceived = () => {
                     bargeInManager.setState('LISTENING')
+                    startSilenceTimer()
                     logger.info(
                       { callSid, turnMs },
                       'Audio playback complete — back to LISTENING',
@@ -265,6 +282,8 @@ export function createStreamHandler(
                     setImmediate(() => {
                       sttCallbacks.onFinalTranscript(buffered)
                     })
+                  } else {
+                    startSilenceTimer()
                   }
                 }
               } catch (error) {
@@ -278,6 +297,8 @@ export function createStreamHandler(
                   setImmediate(() => {
                     sttCallbacks.onFinalTranscript(buffered)
                   })
+                } else {
+                  startSilenceTimer()
                 }
               }
             },
@@ -285,6 +306,24 @@ export function createStreamHandler(
             onError: (err: Error) => {
               logger.error({ err, callSid }, 'STT error')
             },
+          }
+
+          // Silence timer: triggers an AI prompt when the user is quiet in LISTENING state.
+          // Defined here (after sttCallbacks) so it can close over session + sttCallbacks.
+          function startSilenceTimer(): void {
+            clearSilenceTimer()
+            silenceTimer = setTimeout(() => {
+              silenceTimer = null
+              if (!streamSid || bargeInManager.getState() !== 'LISTENING') return
+              logger.info({ callSid }, 'Silence timeout — prompting user')
+              session.messageHistory.push({
+                role: 'system' as const,
+                content:
+                  '[BRAK ODPOWIEDZI: użytkownik nie odezwał się przez 10 sekund. ' +
+                  'Uprzejmie zapytaj czy jest nadal na linii i czy możesz mu pomóc.]',
+              })
+              sttCallbacks.onFinalTranscript('[cisza]')
+            }, SILENCE_TIMEOUT_MS)
           }
 
           sttStream = sttService.createStream(sttCallbacks)
@@ -302,6 +341,7 @@ export function createStreamHandler(
 
         case 'stop': {
           logger.info({ callSid, streamSid }, `${source} stream stopped`)
+          clearSilenceTimer()
 
           if (sttStream) {
             sttStream.close()
@@ -341,6 +381,8 @@ export function createStreamHandler(
         { callSid, code, reason: reason.toString() },
         `${source} WebSocket closed`,
       )
+
+      clearSilenceTimer()
 
       if (sttStream) {
         sttStream.close()

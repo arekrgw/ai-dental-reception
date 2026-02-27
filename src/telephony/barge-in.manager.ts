@@ -25,13 +25,39 @@ export class BargeInManager {
   // Buffered transcript for transcripts arriving during non-LISTENING state
   private bufferedTranscript: string | null = null
 
+  // Stuck-state watchdog: auto-recover to LISTENING if PROCESSING/SPEAKING exceeds 30 s
+  private stuckTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly MAX_TURN_MS = 30_000
+
+  private clearStuckTimer(): void {
+    if (this.stuckTimer) {
+      clearTimeout(this.stuckTimer)
+      this.stuckTimer = null
+    }
+  }
+
+  private scheduleStuckRecovery(): void {
+    this.clearStuckTimer()
+    this.stuckTimer = setTimeout(() => {
+      if (this.state === 'PROCESSING' || this.state === 'SPEAKING') {
+        logger.error({ state: this.state }, 'Stuck-state watchdog: forcing LISTENING recovery')
+        this.state = 'LISTENING'
+      }
+      this.stuckTimer = null
+    }, this.MAX_TURN_MS)
+  }
+
   getState(): BotState {
     return this.state
   }
 
   setState(state: BotState): void {
+    this.clearStuckTimer()
     logger.debug({ from: this.state, to: state }, 'Bot state change')
     this.state = state
+    if (state === 'PROCESSING' || state === 'SPEAKING') {
+      this.scheduleStuckRecovery()
+    }
   }
 
   /**
@@ -42,12 +68,14 @@ export class BargeInManager {
     responseText: string,
     onInterrupt: () => void,
   ): AbortController {
+    this.clearStuckTimer()
     this.state = 'SPEAKING'
     this.ttsAbortController = new AbortController()
     this.onInterrupt = onInterrupt
     this.currentResponseText = responseText
     this.ttsSpeakStartTime = Date.now()
     this.lastBargeInContext = null
+    this.scheduleStuckRecovery()
     logger.debug('Bot started speaking')
     return this.ttsAbortController
   }
