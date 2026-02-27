@@ -3,6 +3,7 @@ import http from 'http'
 import { app } from './server'
 import { createStreamHandler } from './telephony/stream.handler'
 import { DeepgramSTTService } from './stt/deepgram.service'
+import { ElevenLabsScribeSTTService } from './stt/elevenlabs-scribe.service'
 import { ElevenLabsTTSService } from './tts/elevenlabs.service'
 import { DentalAIAgent } from './ai/agent'
 import { AppointmentRepository } from './appointments/appointment.repository'
@@ -11,7 +12,10 @@ import { logger } from './utils/logger'
 const httpServer = http.createServer(app)
 
 // Initialize services
-const sttService = new DeepgramSTTService()
+const sttService =
+  env.STT_PROVIDER === 'elevenlabs'
+    ? new ElevenLabsScribeSTTService()
+    : new DeepgramSTTService()
 const ttsService = new ElevenLabsTTSService()
 const appointmentRepo = new AppointmentRepository()
 const aiAgent = new DentalAIAgent(appointmentRepo)
@@ -22,6 +26,8 @@ createStreamHandler(httpServer, { sttService, ttsService, aiAgent })
 httpServer.listen(env.PORT, () => {
   logger.info(`Server running on http://localhost:${env.PORT}`)
   logger.info(`Input mode: ${env.INPUT_MODE}`)
+  logger.info(`STT provider: ${env.STT_PROVIDER}`)
+  logger.info(`Barge-in: ${env.BARGE_IN_ENABLED ? 'enabled' : 'disabled'}`)
   logger.info('Health check available at GET /health')
   if (env.INPUT_MODE === 'twilio') {
     logger.info('Twilio voice webhook at POST /twilio/voice')

@@ -11,7 +11,7 @@ Verifies the server is running and the database is reachable.
 {
   "status": "ok",
   "db": "connected",
-  "timestamp": "2026-02-24T10:30:00.000Z"
+  "timestamp": "2026-02-27T10:30:00.000Z"
 }
 ```
 
@@ -50,26 +50,40 @@ Twilio calls this endpoint when an incoming call arrives. Returns TwiML that con
 </Response>
 ```
 
+---
+
+## WebSocket Streams
+
+Two WebSocket endpoints are available depending on the input mode.
+
 ### `WSS /twilio/stream`
 
-WebSocket endpoint for Twilio Media Streams. Not called directly -- Twilio connects automatically based on the TwiML response from `/twilio/voice`.
+Used in production (`INPUT_MODE=twilio`). Twilio connects automatically based on the TwiML response from `/twilio/voice`. Not called directly.
 
-**Protocol**: Twilio Media Streams WebSocket protocol
+### `WSS /local/stream`
 
-**Inbound events** (from Twilio):
+Used in local testing mode (`INPUT_MODE=local`). The `npm run local` command connects here to simulate a call using the computer's microphone and speaker.
+
+---
+
+### WebSocket Protocol
+
+Both endpoints share the same Twilio Media Streams WebSocket protocol.
+
+**Inbound events** (from Twilio / local client):
 | Event | Description |
 |-------|-------------|
 | `connected` | Protocol handshake |
-| `start` | Stream metadata (callSid, streamSid, callerPhone) |
+| `start` | Stream metadata: `callSid`, `streamSid`, `callerPhone` |
 | `media` | Base64-encoded mulaw 8kHz audio chunk |
 | `stop` | Call ended |
 | `mark` | Playback position marker |
 
-**Outbound messages** (to Twilio):
+**Outbound messages** (to Twilio / local client):
 | Event | Description |
 |-------|-------------|
-| `media` | Base64-encoded mulaw audio for playback |
-| `clear` | Flush Twilio's audio buffer (used for barge-in) |
+| `media` | Base64-encoded mulaw 8kHz audio for TTS playback |
+| `clear` | Flush Twilio's audio buffer — sent immediately on barge-in to stop buffered audio |
 
 ---
 
@@ -87,7 +101,7 @@ List all appointments for a given date with patient and dentist details.
 **Response 200:**
 ```json
 {
-  "date": "2026-02-25",
+  "date": "2026-02-27",
   "count": 2,
   "appointments": [
     {
@@ -97,8 +111,8 @@ List all appointments for a given date with patient and dentist details.
       "patientPhone": "+48123456789",
       "dentistId": "clxyz...",
       "dentistName": "Anna Kowalska",
-      "startTime": "2026-02-25T09:00:00.000Z",
-      "endTime": "2026-02-25T09:30:00.000Z",
+      "startTime": "2026-02-27T09:00:00.000Z",
+      "endTime": "2026-02-27T09:30:00.000Z",
       "status": "SCHEDULED",
       "notes": null
     }
@@ -128,12 +142,12 @@ Show available appointment slots for a given date.
 **Response 200:**
 ```json
 {
-  "date": "2026-02-25",
+  "date": "2026-02-27",
   "count": 14,
   "slots": [
     {
-      "startTime": "2026-02-25T09:00:00.000Z",
-      "endTime": "2026-02-25T09:30:00.000Z",
+      "startTime": "2026-02-27T09:00:00.000Z",
+      "endTime": "2026-02-27T09:30:00.000Z",
       "dentistId": "clxyz...",
       "dentistName": "Anna Kowalska"
     }
@@ -175,8 +189,8 @@ Browse call logs with pagination and aggregate statistics.
       "id": "clxyz...",
       "callSid": "CA1234...",
       "callerPhone": "+48123456789",
-      "startedAt": "2026-02-24T14:30:00.000Z",
-      "endedAt": "2026-02-24T14:32:05.000Z",
+      "startedAt": "2026-02-27T14:30:00.000Z",
+      "endedAt": "2026-02-27T14:32:05.000Z",
       "durationSeconds": 125,
       "bargeInCount": 2,
       "transcriptSummary": null

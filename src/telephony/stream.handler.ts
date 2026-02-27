@@ -1,8 +1,9 @@
 import WebSocket from 'ws'
 import http from 'http'
 import { logger } from '../utils/logger'
-import { SessionManager } from '../ai/session.manager'
-import { BargeInManager } from './barge-in.manager'
+import { env } from '../config/env'
+import { SessionManager, type ConversationSession } from '../ai/session.manager'
+import { BargeInManager, type BargeInContext } from './barge-in.manager'
 import { base64Decode } from './audio.utils'
 import type { ISTTService, ISTTStream } from '../stt/stt.interface'
 import type { ITTSService } from '../tts/tts.interface'
@@ -53,6 +54,22 @@ type TwilioMessage =
   | { event: 'mark'; mark: { name: string }; streamSid: string }
 
 const sessionManager = new SessionManager()
+
+function annotateInterruptedResponse(
+  session: ConversationSession,
+  ctx: BargeInContext,
+): void {
+  const portionPercent = Math.round(ctx.approximateSpokenPortion * 100)
+
+  session.messageHistory.push({
+    role: 'system' as const,
+    content:
+      `[UWAGA SYSTEMOWA: Twoja poprzednia odpowiedź została przerwana przez pacjenta ` +
+      `po wypowiedzeniu około ${portionPercent}% treści. ` +
+      `Pacjent usłyszał tylko początek. ` +
+      `Nie powtarzaj dosłownie — krótko potwierdź jeśli potrzeba i odnieś się do tego, co mówi pacjent.]`,
+  })
+}
 
 export interface StreamHandlerDeps {
   sttService: ISTTService
@@ -115,23 +132,58 @@ export function createStreamHandler(
             callerPhone,
           )
 
-          // Create STT stream with event handlers
-          sttStream = sttService.createStream({
+          // Define STT callbacks as a named object so onFinalTranscript can re-invoke itself
+          const sttCallbacks = {
             onSpeechStarted: () => {
-              // Barge-in disabled for now
-              logger.debug({ callSid, state: bargeInManager.getState() }, 'Speech started (barge-in disabled)')
-            },
-
-            onFinalTranscript: async (transcript: string) => {
-              if (bargeInManager.getState() !== 'LISTENING') {
-                logger.info(
-                  { callSid, state: bargeInManager.getState(), transcript },
-                  'Ignoring transcript — not in LISTENING state',
+              if (!env.BARGE_IN_ENABLED) {
+                logger.debug(
+                  { callSid, state: bargeInManager.getState() },
+                  'Speech started (barge-in disabled)',
                 )
                 return
               }
 
+              const bargedIn = bargeInManager.handleVoiceActivityDetected()
+              if (bargedIn && streamSid) {
+                // Flush Twilio's audio buffer to stop playback immediately
+                const clearMsg = bargeInManager.getTwilioClearMessage(streamSid)
+                if (ws.readyState === ws.OPEN) {
+                  ws.send(JSON.stringify(clearMsg))
+                  logger.info(
+                    { callSid, streamSid },
+                    'Sent Twilio clear message (barge-in)',
+                  )
+                }
+              }
+            },
+
+            onFinalTranscript: async (transcript: string) => {
               if (!transcript.trim()) return
+
+              // If not in LISTENING state, buffer instead of discarding
+              if (bargeInManager.getState() !== 'LISTENING') {
+                logger.info(
+                  { callSid, state: bargeInManager.getState(), transcript },
+                  'Buffering transcript — not in LISTENING state',
+                )
+                bargeInManager.bufferTranscript(transcript)
+                return
+              }
+
+              // Check for barge-in context from a recent interruption
+              const bargeInCtx = bargeInManager.consumeBargeInContext()
+              if (bargeInCtx) {
+                annotateInterruptedResponse(session, bargeInCtx)
+                session.bargeInCount++
+                logger.info(
+                  {
+                    callSid,
+                    bargeInCount: session.bargeInCount,
+                    approximateSpokenPortion: bargeInCtx.approximateSpokenPortion,
+                  },
+                  'Barge-in context applied to message history',
+                )
+              }
 
               const turnStart = Date.now()
               logger.info({ callSid, transcript }, 'Turn started — processing transcript')
@@ -150,9 +202,12 @@ export function createStreamHandler(
 
               if (!streamSid) return
 
-              const abortController = bargeInManager.startSpeaking(() => {
-                logger.info({ callSid }, 'TTS interrupted by barge-in')
-              })
+              const abortController = bargeInManager.startSpeaking(
+                responseText,
+                () => {
+                  logger.info({ callSid }, 'TTS interrupted by barge-in')
+                },
+              )
 
               try {
                 await ttsService.streamToTwilio(
@@ -172,12 +227,26 @@ export function createStreamHandler(
                 logger.error({ error, callSid }, 'TTS streaming failed')
                 bargeInManager.setState('LISTENING')
               }
+
+              // After TTS completes/aborts, check for any buffered transcript
+              const buffered = bargeInManager.consumeBufferedTranscript()
+              if (buffered && buffered.trim()) {
+                logger.info(
+                  { callSid, bufferedTranscript: buffered },
+                  'Processing buffered transcript from barge-in',
+                )
+                setImmediate(() => {
+                  sttCallbacks.onFinalTranscript(buffered)
+                })
+              }
             },
 
             onError: (err: Error) => {
               logger.error({ err, callSid }, 'STT error')
             },
-          })
+          }
+
+          sttStream = sttService.createStream(sttCallbacks)
 
           break
         }
@@ -185,7 +254,7 @@ export function createStreamHandler(
         case 'media': {
           const audioChunk = base64Decode(message.media.payload)
 
-          // Forward audio to Deepgram STT
+          // Forward audio to STT
           if (sttStream) {
             sttStream.sendAudio(audioChunk)
           }

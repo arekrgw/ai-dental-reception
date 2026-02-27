@@ -23,9 +23,9 @@
             +-------------+-------------+
             |                           |
       +-----v-----+             +------v------+
-      | Deepgram  |             | ElevenLabs  |
-      | STT       |             | TTS         |
-      | (nova-2)  |             | (v2)        |
+      | STT       |             | ElevenLabs  |
+      | Provider  |             | TTS         |
+      | (see §STT)|             | (flash v2.5)|
       +-----------+             +------+------+
             |                          ^
      transcript                        |
@@ -55,8 +55,9 @@
 | ORM | Drizzle ORM | 0.45 |
 | AI SDK | Vercel AI SDK | 6.x |
 | LLM Provider | OpenRouter | - |
-| STT | Deepgram (nova-2) | SDK 4.x |
-| TTS | ElevenLabs (multilingual v2) | SDK 2.x |
+| STT (option A) | Deepgram (nova-3) | SDK 4.x |
+| STT (option B) | ElevenLabs Scribe v2 Realtime | SDK 2.x |
+| TTS | ElevenLabs (eleven_flash_v2_5) | SDK 2.x |
 | Telephony | Twilio Media Streams | SDK 5.x |
 | Validation | Zod | 4.x |
 | Logging | Pino | 10.x |
@@ -79,7 +80,7 @@ src/
     prompts/
       system.prompt.ts        # Polish system prompt template
     tools/
-      index.ts                # 6 AI tools (identify, list, book, cancel, etc.)
+      index.ts                # 4 AI tools (list, check, book, cancel)
   appointments/
     appointment.repository.ts # All appointment DB operations
   config/
@@ -91,19 +92,20 @@ src/
     seed.ts                   # Dev seed data
     migrations/               # Drizzle-generated migrations
   stt/
-    stt.interface.ts          # STT service interface
-    deepgram.service.ts       # Deepgram implementation
+    stt.interface.ts          # ISTTService / ISTTStream interfaces
+    deepgram.service.ts       # Deepgram nova-3 implementation
+    elevenlabs-scribe.service.ts  # ElevenLabs Scribe v2 Realtime implementation
   telephony/
     audio.utils.ts            # Base64 encoding/decoding
-    barge-in.manager.ts       # Barge-in state machine
+    barge-in.manager.ts       # Barge-in state machine with transcript preservation
     stream.handler.ts         # WebSocket handler for Twilio media streams
     twilio.controller.ts      # Twilio webhook (TwiML response)
   tts/
-    tts.interface.ts          # TTS service interface
-    elevenlabs.service.ts     # ElevenLabs implementation
+    tts.interface.ts          # ITTSService interface
+    elevenlabs.service.ts     # ElevenLabs TTS streaming implementation
   utils/
     logger.ts                 # Pino logger setup
-  index.ts                    # Application entry point
+  index.ts                    # Application entry point + service wiring
   server.ts                   # Express app setup
 ```
 
@@ -134,45 +136,64 @@ The stream handler processes Twilio's WebSocket protocol events:
 |-------|--------|
 | `connected` | Protocol handshake acknowledgment |
 | `start` | Extract callSid, streamSid, callerPhone; create session; open STT stream |
-| `media` | Decode base64 audio payload; forward raw bytes to Deepgram STT |
+| `media` | Decode base64 audio payload; forward raw bytes to the active STT provider |
 | `stop` | Close STT stream; end session; update call log in DB |
 | `mark` | Playback position acknowledgment (logged) |
 
 ### 3. Speech-to-Text Pipeline
 
-Deepgram receives mulaw 8kHz audio chunks and produces:
+The STT provider is selected at startup via `STT_PROVIDER`. Both providers implement the same interface:
 
-- **`SpeechStarted`** (VAD event) - Used for barge-in detection. If bot is in SPEAKING state, this triggers interruption.
-- **Final transcripts** - Sent to the AI agent for processing. Interim results are ignored for agent processing.
-- **`UtteranceEnd`** - Signals end of a speech segment.
+**Deepgram (`STT_PROVIDER=deepgram`):**
+- Receives mulaw 8kHz audio as `ArrayBuffer`
+- Emits `SpeechStarted` VAD event for barge-in detection
+- Emits final transcripts on `UtteranceEnd`
 
 Configuration:
 ```
-model: nova-2
-language: pl (Polish)
-encoding: mulaw
-sample_rate: 8000
-channels: 1
-punctuate: true
-vad_events: true
-endpointing: 300ms
-utterance_end_ms: 1000ms
+model:             nova-3
+language:          pl (Polish)
+encoding:          mulaw
+sample_rate:       8000
+channels:          1
+punctuate:         true
+vad_events:        true
+endpointing:       600ms
+utterance_end_ms:  1500ms
+```
+
+**ElevenLabs Scribe v2 Realtime (`STT_PROVIDER=elevenlabs`):**
+- Receives mulaw 8kHz audio as base64-encoded chunks (native `ulaw_8000` support — no transcoding needed)
+- Uses VAD commit strategy: the server auto-commits transcript segments on silence
+- Speech start is inferred from the first non-empty `partial_transcript` event (Scribe has no discrete VAD event)
+- Emits `committed_transcript` as the final result
+
+Configuration:
+```
+model_id:                  scribe_v2_realtime
+audio_format:              ulaw_8000
+sample_rate:               8000
+language_code:             pl (Polish)
+commit_strategy:           vad
 ```
 
 ### 4. AI Agent Processing
 
 When a final transcript arrives:
 
-1. The barge-in manager must be in `LISTENING` state (otherwise transcript is ignored)
-2. State transitions to `PROCESSING`
-3. Transcript is appended to the session's message history
-4. `generateText()` is called with:
-   - System prompt (Polish dental receptionist persona)
-   - Full conversation history
-   - 6 tools for appointment management
-   - Step limit of 5 (prevents runaway tool loops)
-5. Response messages are appended to history for context continuity
-6. State transitions to `SPEAKING`
+1. If state is not `LISTENING`, the transcript is **buffered** (not discarded) and replayed after the current turn ends
+2. If there is a pending barge-in context (previous response was interrupted), a Polish system note is injected into `messageHistory`:
+   > *[UWAGA SYSTEMOWA: Twoja poprzednia odpowiedź została przerwana przez pacjenta po wypowiedzeniu około X%. …]*
+3. `session.bargeInCount` is incremented
+4. State transitions to `PROCESSING`
+5. Transcript is appended to the session's message history
+6. `generateText()` is called with:
+   - System prompt (Polish dental receptionist persona, with caller phone and current date/time)
+   - Full conversation history (including barge-in annotations)
+   - 4 tools for appointment management
+   - Stop condition: `stepCountIs(5)` (prevents runaway tool loops)
+7. Response messages are appended to history for context continuity
+8. State transitions to `SPEAKING`
 
 On error, the user message is removed from history and a Polish error message is returned.
 
@@ -180,11 +201,11 @@ On error, the user message is removed from history and a Polish error message is
 
 The AI response text is streamed through ElevenLabs:
 
-1. `textToSpeech.stream()` is called with `ulaw_8000` output format
+1. `textToSpeech.stream()` is called with `ulaw_8000` output format and `AbortSignal`
 2. Audio chunks are read from the response stream
 3. Each chunk is base64-encoded and wrapped in a Twilio media message
 4. Messages are sent over the WebSocket to Twilio for playback
-5. An `AbortSignal` is passed to support barge-in cancellation
+5. If the signal is aborted mid-stream (barge-in), streaming stops immediately
 
 ## Barge-In State Machine
 
@@ -195,28 +216,59 @@ The AI response text is streamed through ElevenLabs:
         |                               AI response ready
         |                                      |
         +--- barge-in detected ------- SPEAKING
-        |   (VAD + abort TTS +              |
-        |    clear Twilio buffer)           |
-        |                            TTS complete
-        +-----------------------------------+
+        |   (VAD event + abort TTS +         |
+        |    clear Twilio buffer +           |
+        |    annotate history)         TTS complete
+        |                                      |
+        +--------------------------------------+
 ```
 
 ### States
 
 | State | Description |
 |-------|-------------|
-| `LISTENING` | Waiting for patient speech. STT is active, transcripts are processed. |
-| `PROCESSING` | AI is generating a response. Transcripts arriving in this state are ignored. |
-| `SPEAKING` | TTS audio is being streamed to Twilio. VAD events trigger barge-in. |
+| `LISTENING` | Waiting for patient speech. STT is active; transcripts are processed normally. |
+| `PROCESSING` | AI is generating a response. Transcripts arriving here are buffered, not discarded. |
+| `SPEAKING` | TTS audio is being streamed to Twilio. VAD events trigger barge-in (if enabled). |
 
-### Barge-In Sequence
+### Barge-In Sequence (when `BARGE_IN_ENABLED=true`)
 
-1. Deepgram fires `SpeechStarted` event while bot is in `SPEAKING` state
-2. `BargeInManager.handleVoiceActivityDetected()` is called
-3. The `AbortController` is aborted, cancelling the TTS stream
-4. A Twilio `clear` message (`{ event: 'clear', streamSid }`) flushes the audio buffer
-5. Session's `bargeInCount` is incremented
-6. State returns to `LISTENING`
+1. STT VAD fires `onSpeechStarted` while bot is in `SPEAKING` state
+2. `BargeInManager.handleVoiceActivityDetected()` is called:
+   - Estimates the approximate spoken portion (time elapsed × ~15 chars/sec)
+   - Stores a `BargeInContext` with the full response text and portion estimate
+   - Aborts the `AbortController`, cancelling the TTS stream
+   - Transitions state to `LISTENING` immediately (so the incoming transcript is accepted, not buffered)
+   - Calls the `onInterrupt` callback
+3. Stream handler sends a Twilio `clear` message to flush the audio buffer on Twilio's side
+4. The next `onFinalTranscript` from STT is processed normally in `LISTENING` state:
+   - Barge-in context is consumed and a Polish system note is prepended to `messageHistory`
+   - `session.bargeInCount` is incremented
+   - Turn processing proceeds as usual
+
+### Transcript Buffering
+
+If a transcript arrives while the state is `PROCESSING` (AI is still thinking), it is stored in `BargeInManager.bufferTranscript()` rather than discarded. After the current TTS turn completes (or is aborted), `consumeBufferedTranscript()` replays the buffered transcript through `setImmediate`, ensuring no user input is ever lost.
+
+## STT Provider Interface
+
+Both STT implementations satisfy the same interface, making the stream handler provider-agnostic:
+
+```typescript
+interface ISTTService {
+  createStream(callbacks: {
+    onSpeechStarted: () => void          // VAD: patient started speaking
+    onFinalTranscript: (text: string) => void  // Committed transcript
+    onError: (err: Error) => void
+  }): ISTTStream
+}
+
+interface ISTTStream {
+  sendAudio(chunk: Buffer): void   // Forward raw audio from Twilio
+  keepAlive(): void                // Prevent idle timeout
+  close(): void                   // Tear down connection
+}
+```
 
 ## Database Schema
 
@@ -301,18 +353,18 @@ interface ConversationSession {
   callSid: string
   streamSid: string
   callerPhone: string
-  messageHistory: ModelMessage[]
+  messageHistory: ModelMessage[]   // Full conversation including barge-in annotations
   isActive: boolean
   startedAt: Date
-  bargeInCount: number
+  bargeInCount: number             // Incremented on each barge-in event
 }
 ```
 
 ### Lifecycle
 
 1. **Creation** (`SessionManager.create()`) - On `start` event from Twilio. Inserts a call log row into SQLite.
-2. **Active use** - Session accumulates message history, tracks barge-in count.
-3. **Deletion** (`SessionManager.delete()`) - On `stop` event or WebSocket close. Updates call log with end time, duration, and barge-in count.
+2. **Active use** - Session accumulates message history and tracks barge-in count.
+3. **Deletion** (`SessionManager.delete()`) - On `stop` event or WebSocket close. Updates call log with end time, duration, and final barge-in count.
 
 Call log DB operations are wrapped in try-catch to ensure DB failures don't crash active calls.
 
@@ -347,11 +399,11 @@ Services are wired in `src/index.ts` and passed through constructor/function par
 
 ```
 index.ts
-  ├── DeepgramSTTService (implements ISTTService)
+  ├── sttService: DeepgramSTTService | ElevenLabsScribeSTTService  (selected by STT_PROVIDER)
   ├── ElevenLabsTTSService (implements ITTSService)
   ├── AppointmentRepository
   ├── DentalAIAgent(repo)
   └── createStreamHandler(httpServer, { sttService, ttsService, aiAgent })
 ```
 
-This pattern allows swapping implementations (e.g., different STT/TTS providers) without changing the stream handler.
+Both STT services implement `ISTTService`, so the stream handler and barge-in logic are completely agnostic of which provider is active.

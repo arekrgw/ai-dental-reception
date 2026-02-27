@@ -11,7 +11,12 @@ const envSchema = z
     TWILIO_ACCOUNT_SID: z.string().default(''),
     TWILIO_AUTH_TOKEN: z.string().default(''),
     TWILIO_PHONE_NUMBER: z.string().default(''),
-    DEEPGRAM_API_KEY: z.string().min(1, 'DEEPGRAM_API_KEY is required'),
+    STT_PROVIDER: z.enum(['deepgram', 'elevenlabs']).default('deepgram'),
+    BARGE_IN_ENABLED: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((v) => v === 'true'),
+    DEEPGRAM_API_KEY: z.string().default(''),
     ELEVENLABS_API_KEY: z.string().min(1, 'ELEVENLABS_API_KEY is required'),
     ELEVENLABS_VOICE_ID: z.string().min(1, 'ELEVENLABS_VOICE_ID is required'),
   })
@@ -27,6 +32,15 @@ const envSchema = z
       return true
     },
     'TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_PHONE_NUMBER are required when INPUT_MODE=twilio',
+  )
+  .refine(
+    (data) => {
+      if (data.STT_PROVIDER === 'deepgram') {
+        return data.DEEPGRAM_API_KEY.length > 0
+      }
+      return true
+    },
+    'DEEPGRAM_API_KEY is required when STT_PROVIDER=deepgram',
   )
 
 const parsed = envSchema.safeParse(process.env)
