@@ -75,15 +75,16 @@ Both endpoints share the same Twilio Media Streams WebSocket protocol.
 |-------|-------------|
 | `connected` | Protocol handshake |
 | `start` | Stream metadata: `callSid`, `streamSid`, `callerPhone` |
-| `media` | Base64-encoded mulaw 8kHz audio chunk |
+| `media` | Base64-encoded mulaw 8kHz audio chunk; also triggers audio-level VAD for barge-in |
 | `stop` | Call ended |
-| `mark` | Playback position marker |
+| `mark` | Playback acknowledgment — when the mark name matches the pending TTS-end mark, state transitions from `SPEAKING` to `LISTENING` |
 
 **Outbound messages** (to Twilio / local client):
 | Event | Description |
 |-------|-------------|
 | `media` | Base64-encoded mulaw 8kHz audio for TTS playback |
-| `clear` | Flush Twilio's audio buffer — sent immediately on barge-in to stop buffered audio |
+| `clear` | Flush client's audio buffer — sent immediately on barge-in to stop buffered audio |
+| `mark` | Sent after the last TTS audio chunk with a unique name (e.g. `tts_end_<timestamp>`); client echoes it back when audio queue drains |
 
 ---
 

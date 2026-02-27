@@ -20,9 +20,12 @@ let recProcess: ChildProcess | null = null
 let shuttingDown = false
 
 /**
- * AUDIO PLAYER (The Fix)
+ * AUDIO PLAYER
  * Uses a manual write loop to ensure continuous playback.
  * If the queue is empty, it writes silence to keep the hardware open.
+ *
+ * Supports the Twilio mark protocol: after all audio plays, echoes the
+ * pending mark back to the server so the server can transition to LISTENING.
  */
 class AudioPlayer {
   private speaker: Speaker | null = null
@@ -33,8 +36,38 @@ class AudioPlayer {
   // 160 samples * 2 channels * 2 bytes = 640 bytes
   private silenceBuffer = Buffer.alloc(640, 0)
 
+  // Mark protocol support
+  private pendingMark: string | null = null
+  private queueHadContent: boolean = false
+  private onSendMark: ((name: string) => void) | null = null
+
   constructor() {
     this.initSpeaker()
+  }
+
+  /** Register callback that sends a mark name back to the server. */
+  public setMarkSender(fn: (name: string) => void) {
+    this.onSendMark = fn
+  }
+
+  /**
+   * Store a mark received from the server. When the audio queue drains
+   * after real content was played, this mark is echoed back.
+   * If the queue is already empty (edge case), sends immediately.
+   */
+  public setPendingMark(name: string) {
+    this.pendingMark = name
+    if (!this.queueHadContent && this.audioQueue.length === 0) {
+      // Queue was already empty — send immediately (e.g. mark arrived after barge-in cleared queue)
+      this.flushMark()
+    }
+  }
+
+  private flushMark() {
+    if (this.pendingMark && this.onSendMark) {
+      this.onSendMark(this.pendingMark)
+      this.pendingMark = null
+    }
   }
 
   private initSpeaker() {
@@ -89,6 +122,10 @@ class AudioPlayer {
 
   public clearBuffer() {
     this.audioQueue = []
+    this.queueHadContent = false
+    // Barge-in cleared the queue — flush the pending mark immediately so the
+    // server doesn't wait for a drain that won't naturally happen.
+    this.flushMark()
     // We don't stop the loop; the next loop tick will just play silence.
     // This makes the interruption instant and click-free.
   }
@@ -109,9 +146,15 @@ class AudioPlayer {
     let chunkToPlay: Buffer
 
     if (this.audioQueue.length > 0) {
-        // Play real audio
+        // Play real audio — track that we had content (for mark drain detection)
+        this.queueHadContent = true
         chunkToPlay = this.audioQueue.shift()!
     } else {
+        if (this.queueHadContent) {
+          // Queue just drained after real audio: echo the pending mark back to server
+          this.queueHadContent = false
+          this.flushMark()
+        }
         // Queue empty? Play silence to keep hardware alive.
         chunkToPlay = this.silenceBuffer
     }
@@ -194,6 +237,14 @@ function connect(): void {
   console.log(`Connecting to ${SERVER_URL}...`)
   ws = new WebSocket(SERVER_URL)
 
+  // Wire the mark sender: when AudioPlayer calls flushMark(), echo the name to the server
+  player.setMarkSender((name) => {
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ event: 'mark', streamSid, mark: { name } }))
+      console.log(`[mark] sent back: ${name}`)
+    }
+  })
+
   ws.on('open', () => {
     console.log('Connected to server')
     ws.send(JSON.stringify({ event: 'connected', protocol: 'Call', version: '1.0.0' }))
@@ -217,6 +268,11 @@ function connect(): void {
         player.addMulawChunk(Buffer.from(msg.media.payload, 'base64'))
       } else if (msg.event === 'clear') {
         player.clearBuffer()
+      } else if (msg.event === 'mark') {
+        // Server sent a mark after TTS audio. Store it — AudioPlayer will echo it
+        // back once the audio queue drains (confirming audio has finished playing).
+        const markName = msg.mark?.name
+        if (markName) player.setPendingMark(markName)
       } else if (msg.event === 'stop') {
         cleanup()
         process.exit(0)
@@ -242,3 +298,33 @@ connect()
 
 process.on('SIGINT', () => { cleanup(); process.exit(0) })
 process.on('SIGTERM', () => { cleanup(); process.exit(0) })
+
+// --- Keyboard barge-in (local testing convenience) ---
+// Press Space or Enter to immediately trigger barge-in:
+//   injects 3 frames of max-amplitude μ-law audio, which trips the server's
+//   audio-level VAD (VAD_REQUIRED_FRAMES consecutive loud frames → barge-in).
+if (process.stdin.isTTY) {
+  process.stdin.setRawMode(true)
+  process.stdin.resume()
+  process.stdin.on('data', (key: Buffer) => {
+    if (key[0] === 3) { cleanup(); process.exit(0) } // Ctrl+C
+    if ((key[0] === 32 || key[0] === 13) && ws?.readyState === WebSocket.OPEN) {
+      // 0x00 in μ-law = maximum amplitude sample
+      const trigger = Buffer.alloc(480, 0x00) // 3 × 160-byte frames = 60ms
+      for (let i = 0; i < 3; i++) {
+        ws.send(JSON.stringify({
+          event: 'media',
+          media: {
+            track: 'inbound',
+            chunk: String(Date.now()),
+            timestamp: String(Date.now()),
+            payload: trigger.subarray(i * 160, (i + 1) * 160).toString('base64'),
+          },
+          streamSid,
+        }))
+      }
+      console.log('[barge-in] keyboard triggered')
+    }
+  })
+  console.log('Controls: [SPACE/ENTER] barge-in | [CTRL+C] quit')
+}

@@ -53,6 +53,33 @@ type TwilioMessage =
   | TwilioStopMessage
   | { event: 'mark'; mark: { name: string }; streamSid: string }
 
+// ---------------------------------------------------------------------------
+// μ-law (G.711) audio-level VAD helpers
+// Decodes a single μ-law byte to a signed 16-bit PCM sample value.
+// ---------------------------------------------------------------------------
+function decodeMulawSample(byte: number): number {
+  byte = ~byte & 0xff
+  const sign = byte & 0x80 ? -1 : 1
+  const exp = (byte >> 4) & 0x07
+  const mantissa = byte & 0x0f
+  return sign * (((1 << (exp + 5)) | (mantissa << (exp + 1))) - 0x84)
+}
+
+/** Compute RMS energy of a μ-law encoded buffer (0 = silence, ~32767 = max). */
+function getMulawRMS(buffer: Buffer): number {
+  let sumSq = 0
+  for (let i = 0; i < buffer.length; i++)
+    sumSq += decodeMulawSample(buffer[i]) ** 2
+  return Math.sqrt(sumSq / buffer.length)
+}
+
+/** RMS threshold for voice activity. Typical speech: 1000–5000; silence: 50–150. */
+const VAD_RMS_THRESHOLD = 300
+/** Number of consecutive loud frames required before triggering barge-in (~60ms at 20ms/frame). */
+const VAD_REQUIRED_FRAMES = 3
+
+// ---------------------------------------------------------------------------
+
 const sessionManager = new SessionManager()
 
 function annotateInterruptedResponse(
@@ -106,6 +133,16 @@ export function createStreamHandler(
     let sttStream: ISTTStream | null = null
     const bargeInManager = new BargeInManager()
 
+    // Mark-based LISTENING transition.
+    // After TTS finishes streaming, the server sends a mark and stays in SPEAKING state.
+    // LISTENING is only set when the mark echoes back from the client — confirming that
+    // the audio has actually finished playing (not just that it was sent over the wire).
+    let pendingMarkName: string | null = null
+    let onMarkReceived: (() => void) | null = null
+
+    // Audio-level VAD: consecutive loud-frame counter for debouncing noise.
+    let voiceFrameCount = 0
+
     ws.on('message', (data) => {
       const message = JSON.parse(data.toString()) as TwilioMessage
 
@@ -145,13 +182,17 @@ export function createStreamHandler(
 
               const bargedIn = bargeInManager.handleVoiceActivityDetected()
               if (bargedIn && streamSid) {
-                // Flush Twilio's audio buffer to stop playback immediately
+                // Cancel pending mark — barge-in already transitioned to LISTENING
+                pendingMarkName = null
+                onMarkReceived = null
+
+                // Flush Twilio's/client's audio buffer to stop playback immediately
                 const clearMsg = bargeInManager.getTwilioClearMessage(streamSid)
                 if (ws.readyState === ws.OPEN) {
                   ws.send(JSON.stringify(clearMsg))
                   logger.info(
                     { callSid, streamSid },
-                    'Sent Twilio clear message (barge-in)',
+                    'Sent clear message (barge-in via STT)',
                   )
                 }
               }
@@ -218,26 +259,60 @@ export function createStreamHandler(
                 )
 
                 const turnMs = Date.now() - turnStart
-                // Only switch back to LISTENING if not aborted (barge-in already switches state)
-                if (!abortController.signal.aborted) {
-                  bargeInManager.setState('LISTENING')
-                  logger.info({ callSid, turnMs }, 'Turn completed — back to LISTENING')
+
+                if (!abortController.signal.aborted && streamSid) {
+                  // All TTS chunks have been sent, but the client still has audio buffered.
+                  // Send a mark and wait for the client to echo it back — only then
+                  // transition to LISTENING (confirming audio has actually finished playing).
+                  const markName = `tts_end_${Date.now()}`
+                  pendingMarkName = markName
+                  onMarkReceived = () => {
+                    bargeInManager.setState('LISTENING')
+                    logger.info(
+                      { callSid, turnMs },
+                      'Audio playback complete — back to LISTENING',
+                    )
+                    const buffered = bargeInManager.consumeBufferedTranscript()
+                    if (buffered && buffered.trim()) {
+                      setImmediate(() => {
+                        sttCallbacks.onFinalTranscript(buffered)
+                      })
+                    }
+                  }
+                  ws.send(
+                    JSON.stringify({
+                      event: 'mark',
+                      streamSid,
+                      mark: { name: markName },
+                    }),
+                  )
+                  logger.debug(
+                    { callSid, markName },
+                    'TTS mark sent — awaiting playback confirmation',
+                  )
+                } else {
+                  // Barge-in already transitioned state; just drain any buffered transcript
+                  pendingMarkName = null
+                  onMarkReceived = null
+                  const buffered = bargeInManager.consumeBufferedTranscript()
+                  if (buffered && buffered.trim()) {
+                    setImmediate(() => {
+                      sttCallbacks.onFinalTranscript(buffered)
+                    })
+                  }
                 }
               } catch (error) {
                 logger.error({ error, callSid }, 'TTS streaming failed')
+                // Clear mark state and recover to LISTENING so conversation can continue
+                pendingMarkName = null
+                onMarkReceived = null
                 bargeInManager.setState('LISTENING')
-              }
-
-              // After TTS completes/aborts, check for any buffered transcript
-              const buffered = bargeInManager.consumeBufferedTranscript()
-              if (buffered && buffered.trim()) {
-                logger.info(
-                  { callSid, bufferedTranscript: buffered },
-                  'Processing buffered transcript from barge-in',
-                )
-                setImmediate(() => {
-                  sttCallbacks.onFinalTranscript(buffered)
-                })
+                const buffered = bargeInManager.consumeBufferedTranscript()
+                if (buffered && buffered.trim()) {
+                  setImmediate(() => {
+                    sttCallbacks.onFinalTranscript(buffered)
+                  })
+                }
               }
             },
 
@@ -254,7 +329,33 @@ export function createStreamHandler(
         case 'media': {
           const audioChunk = base64Decode(message.media.payload)
 
-          // Forward audio to STT
+          // Audio-level barge-in: detect voice energy directly from μ-law bytes.
+          // Fires at ~60ms (3 consecutive 20ms frames above threshold) — faster than
+          // waiting for STT onSpeechStarted (~150ms latency). Provider-agnostic.
+          if (env.BARGE_IN_ENABLED && bargeInManager.getState() === 'SPEAKING') {
+            if (getMulawRMS(audioChunk) > VAD_RMS_THRESHOLD) {
+              voiceFrameCount++
+              if (voiceFrameCount >= VAD_REQUIRED_FRAMES && streamSid) {
+                voiceFrameCount = 0
+                const bargedIn = bargeInManager.handleVoiceActivityDetected()
+                if (bargedIn) {
+                  // Cancel pending mark — barge-in already transitioned to LISTENING
+                  pendingMarkName = null
+                  onMarkReceived = null
+                  ws.send(
+                    JSON.stringify(bargeInManager.getTwilioClearMessage(streamSid)),
+                  )
+                  logger.info({ callSid }, 'Audio-level barge-in triggered')
+                }
+              }
+            } else {
+              voiceFrameCount = 0 // reset on silence frame
+            }
+          } else {
+            voiceFrameCount = 0 // reset when not in SPEAKING state
+          }
+
+          // Forward audio to STT provider
           if (sttStream) {
             sttStream.sendAudio(audioChunk)
           }
@@ -275,9 +376,19 @@ export function createStreamHandler(
           break
         }
 
-        case 'mark':
-          logger.debug({ name: message.mark.name }, `${source} mark received`)
+        case 'mark': {
+          const markName = message.mark?.name
+          logger.debug({ name: markName }, `${source} mark received`)
+
+          // If this mark matches what we sent after TTS, fire the playback-complete callback
+          if (markName && markName === pendingMarkName && onMarkReceived) {
+            const cb = onMarkReceived
+            pendingMarkName = null
+            onMarkReceived = null
+            cb()
+          }
           break
+        }
 
         default:
           logger.warn(

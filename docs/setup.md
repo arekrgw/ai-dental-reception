@@ -64,8 +64,10 @@ All variables are validated at startup using Zod. The server will refuse to star
 ### Enabling Barge-In
 
 Set `BARGE_IN_ENABLED=true` to let callers interrupt the bot mid-sentence. When enabled:
-- The TTS stream is aborted on voice activity
-- Twilio's audio buffer is cleared immediately
+- Voice energy is detected directly from raw μ-law audio (~60ms latency) as the primary trigger
+- The STT provider's `onSpeechStarted` event fires as a secondary trigger (~150ms latency)
+- The TTS stream is aborted and the client's audio buffer is flushed immediately
+- The server remains in `SPEAKING` state until a mark confirms audio has fully played; only then does it transition to `LISTENING`
 - The caller's interrupting speech is still transcribed and processed
 - The LLM receives a Polish system note explaining the interruption
 
@@ -144,6 +146,8 @@ npm run local
 ```
 
 The local client connects to `WSS /local/stream`, records from your microphone, and plays TTS audio through your speaker. This mode does not require Twilio credentials.
+
+When `BARGE_IN_ENABLED=true`, the local client also supports **keyboard barge-in**: press **Space** or **Enter** to immediately interrupt the bot mid-sentence. This injects synthetic loud audio frames that trip the server's audio-level VAD, providing a reliable way to test barge-in without needing to speak at exactly the right moment. Press **Ctrl+C** to end the session.
 
 ## Verification
 
@@ -243,5 +247,7 @@ Ensure your ngrok URL is correct and uses `https://`. Twilio requires a publicly
 
 - Confirm `BARGE_IN_ENABLED=true` is set and the server restarted
 - Check the startup log: it prints `Barge-in: enabled`
-- If using `STT_PROVIDER=elevenlabs`, `onSpeechStarted` fires on the first non-empty partial transcript, so there may be a ~100ms delay vs. Deepgram's discrete VAD event
-- Verify the Twilio `clear` message appears in server logs when you speak over the bot
+- In local mode, press **Space** or **Enter** mid-sentence to test barge-in via keyboard — this reliably triggers the audio-level VAD regardless of mic sensitivity
+- Check server logs for `Audio-level barge-in triggered` (primary path) or `Sent clear message (barge-in via STT)` (secondary path)
+- After the bot finishes speaking normally, the log should show `Audio playback complete — back to LISTENING` along with a `[mark] sent back: tts_end_...` in the local client console — if neither appears, the mark protocol may not be wiring up correctly
+- Verify the `clear` event appears in the local client console and that `player.clearBuffer()` is reached

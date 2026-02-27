@@ -136,9 +136,9 @@ The stream handler processes Twilio's WebSocket protocol events:
 |-------|--------|
 | `connected` | Protocol handshake acknowledgment |
 | `start` | Extract callSid, streamSid, callerPhone; create session; open STT stream |
-| `media` | Decode base64 audio payload; forward raw bytes to the active STT provider |
+| `media` | Decode base64 audio; run audio-level VAD for barge-in; forward raw bytes to STT |
 | `stop` | Close STT stream; end session; update call log in DB |
-| `mark` | Playback position acknowledgment (logged) |
+| `mark` | If it matches the pending TTS-end mark, transition state to LISTENING |
 
 ### 3. Speech-to-Text Pipeline
 
@@ -204,8 +204,10 @@ The AI response text is streamed through ElevenLabs:
 1. `textToSpeech.stream()` is called with `ulaw_8000` output format and `AbortSignal`
 2. Audio chunks are read from the response stream
 3. Each chunk is base64-encoded and wrapped in a Twilio media message
-4. Messages are sent over the WebSocket to Twilio for playback
+4. Messages are sent over the WebSocket to Twilio/local client for playback
 5. If the signal is aborted mid-stream (barge-in), streaming stops immediately
+6. After all audio chunks are sent, a named `mark` event is sent over the WebSocket
+7. The server stays in `SPEAKING` state until the mark echoes back, confirming the audio queue has drained on the client side, at which point state transitions to `LISTENING`
 
 ## Barge-In State Machine
 
@@ -216,10 +218,10 @@ The AI response text is streamed through ElevenLabs:
         |                               AI response ready
         |                                      |
         +--- barge-in detected ------- SPEAKING
-        |   (VAD event + abort TTS +         |
-        |    clear Twilio buffer +           |
-        |    annotate history)         TTS complete
-        |                                      |
+        |   (audio-level VAD or               |
+        |    STT onSpeechStarted;        mark echoed back
+        |    abort TTS + clear buffer +       (audio done)
+        |    annotate history)                 |
         +--------------------------------------+
 ```
 
@@ -229,22 +231,49 @@ The AI response text is streamed through ElevenLabs:
 |-------|-------------|
 | `LISTENING` | Waiting for patient speech. STT is active; transcripts are processed normally. |
 | `PROCESSING` | AI is generating a response. Transcripts arriving here are buffered, not discarded. |
-| `SPEAKING` | TTS audio is being streamed to Twilio. VAD events trigger barge-in (if enabled). |
+| `SPEAKING` | TTS audio is streaming AND playing on client. State persists until client confirms audio finished (via mark) or barge-in fires. |
+
+### LISTENING Transition — Mark Protocol
+
+After `streamToTwilio()` returns, ElevenLabs TTS may have generated audio faster than real-time, leaving a significant amount of audio still buffered on the client. Setting state to LISTENING at this point would break barge-in (state wouldn't be SPEAKING when the user speaks).
+
+Instead:
+1. Server sends `{ event: "mark", streamSid, mark: { name: "tts_end_<timestamp>" } }` immediately after all TTS chunks
+2. Server keeps state = `SPEAKING`, stores a callback keyed by the mark name
+3. Client plays audio from its queue; when the queue drains after real content, it echoes the mark back: `{ event: "mark", mark: { name: "tts_end_<timestamp>" } }`
+4. Server receives the mark → fires callback → `setState('LISTENING')` + processes any buffered transcript
+
+For Twilio production calls, Twilio implements this mark protocol natively. For the local client (`local-client.ts`), `AudioPlayer` echoes marks when `queueHadContent` transitions from true → false.
 
 ### Barge-In Sequence (when `BARGE_IN_ENABLED=true`)
 
-1. STT VAD fires `onSpeechStarted` while bot is in `SPEAKING` state
-2. `BargeInManager.handleVoiceActivityDetected()` is called:
-   - Estimates the approximate spoken portion (time elapsed × ~15 chars/sec)
-   - Stores a `BargeInContext` with the full response text and portion estimate
-   - Aborts the `AbortController`, cancelling the TTS stream
-   - Transitions state to `LISTENING` immediately (so the incoming transcript is accepted, not buffered)
-   - Calls the `onInterrupt` callback
-3. Stream handler sends a Twilio `clear` message to flush the audio buffer on Twilio's side
-4. The next `onFinalTranscript` from STT is processed normally in `LISTENING` state:
-   - Barge-in context is consumed and a Polish system note is prepended to `messageHistory`
-   - `session.bargeInCount` is incremented
-   - Turn processing proceeds as usual
+Two independent triggers both call `BargeInManager.handleVoiceActivityDetected()`:
+
+**Primary — Audio-level VAD** (`case 'media'` in `stream.handler.ts`):
+1. Each incoming μ-law frame is decoded and its RMS energy is measured inline
+2. Three consecutive frames above `VAD_RMS_THRESHOLD` (300) while state=`SPEAKING` trigger barge-in
+3. Latency: ~60ms (3 × 20ms frames)
+4. Provider-agnostic — works with both Deepgram and ElevenLabs Scribe
+
+**Secondary — STT `onSpeechStarted`**:
+1. ElevenLabs Scribe fires on first non-empty `partial_transcript`; Deepgram fires on `SpeechStarted` event
+2. Latency: ~150ms
+3. Provides redundancy if audio-level VAD misses a quiet speaker
+
+**On either trigger**, `handleVoiceActivityDetected()`:
+- Estimates the approximate spoken portion (elapsed time × ~15 chars/sec)
+- Stores a `BargeInContext` with the full response text and portion estimate
+- Aborts the `AbortController`, cancelling the TTS stream
+- Transitions state to `LISTENING` immediately
+- Cancels the pending mark callback (no longer needed)
+- Calls the `onInterrupt` callback
+
+Stream handler then sends a `clear` message to flush any remaining audio from the client's buffer.
+
+The next `onFinalTranscript` from STT is processed normally in `LISTENING` state:
+- Barge-in context is consumed and a Polish system note is prepended to `messageHistory`
+- `session.bargeInCount` is incremented
+- Turn processing proceeds as usual
 
 ### Transcript Buffering
 
