@@ -84,9 +84,10 @@ export interface StreamHandlerDeps {
 export function createStreamHandler(
   httpServer: http.Server,
   deps: StreamHandlerDeps,
-): void {
+): () => void {
   const wss = new WebSocket.Server({ noServer: true })
   const { sttService, ttsService, aiAgent } = deps
+  const activeConnections = new Set<WebSocket>()
 
   httpServer.on('upgrade', (request, socket, head) => {
     const pathname = request.url?.split('?')[0]
@@ -101,6 +102,8 @@ export function createStreamHandler(
   })
 
   wss.on('connection', (ws, request) => {
+    activeConnections.add(ws)
+    ws.once('close', () => activeConnections.delete(ws))
     const isLocal = request.url?.startsWith('/local/')
     const source = isLocal ? 'local' : 'twilio'
     logger.info({ source }, 'WebSocket connected')
@@ -398,6 +401,14 @@ export function createStreamHandler(
       logger.error({ callSid, error }, `${source} WebSocket error`)
     })
   })
+
+  return function cleanup() {
+    for (const ws of activeConnections) {
+      ws.terminate()
+    }
+    activeConnections.clear()
+    wss.close()
+  }
 }
 
 export { sessionManager }

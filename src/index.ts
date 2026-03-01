@@ -1,5 +1,6 @@
 import { env } from './config/env'
 import http from 'http'
+import type { Socket } from 'net'
 import { app } from './server'
 import { createStreamHandler } from './telephony/stream.handler'
 import { DeepgramSTTService } from './stt/deepgram.service'
@@ -11,6 +12,13 @@ import { logger } from './utils/logger'
 
 const httpServer = http.createServer(app)
 
+// Track open HTTP sockets so we can destroy them on shutdown and free the port immediately.
+const activeSockets = new Set<Socket>()
+httpServer.on('connection', (socket) => {
+  activeSockets.add(socket)
+  socket.once('close', () => activeSockets.delete(socket))
+})
+
 // Initialize services
 const sttService =
   env.STT_PROVIDER === 'elevenlabs'
@@ -21,7 +29,7 @@ const appointmentRepo = new AppointmentRepository()
 const aiAgent = new DentalAIAgent(appointmentRepo)
 
 // Wire WebSocket upgrade handler for Twilio media streams
-createStreamHandler(httpServer, { sttService, ttsService, aiAgent })
+const cleanupWebSockets = createStreamHandler(httpServer, { sttService, ttsService, aiAgent })
 
 httpServer.listen(env.PORT, () => {
   logger.info(`Server running on http://localhost:${env.PORT}`)
@@ -38,9 +46,14 @@ httpServer.listen(env.PORT, () => {
   }
 })
 
-// Graceful shutdown — close the server so the port is freed on crash/signal
+// Graceful shutdown — destroy all connections immediately so the port is freed right away.
 function shutdown(reason: string) {
   logger.info({ reason }, 'Shutting down server...')
+  cleanupWebSockets()
+  for (const socket of activeSockets) {
+    socket.destroy()
+  }
+  activeSockets.clear()
   httpServer.close(() => {
     logger.info('Server closed')
     process.exit(reason === 'uncaughtException' ? 1 : 0)
