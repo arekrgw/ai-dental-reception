@@ -1,4 +1,4 @@
-import { eq, and, gte, lt, gt, or, asc, desc } from 'drizzle-orm'
+import { eq, and, gte, lt, gt, or, asc, desc, ne } from 'drizzle-orm'
 import { createId } from '@paralleldrive/cuid2'
 import { db } from '../db/client'
 import {
@@ -314,6 +314,136 @@ export class AppointmentRepository {
       notes: appt.notes,
       createdAt: appt.createdAt,
     }
+  }
+
+  rescheduleAppointment(
+    appointmentId: string,
+    patientPhone: string,
+    newDentistId: string,
+    newStartTime: Date,
+    durationMinutes: number,
+    notes?: string,
+  ): { cancelled: AppointmentRecord; booked: AppointmentRecord } {
+    return db.transaction((tx) => {
+      // Step 1: Verify ownership and status
+      const appt = tx
+        .select({
+          id: appointments.id,
+          patientId: appointments.patientId,
+          dentistId: appointments.dentistId,
+          startTime: appointments.startTime,
+          endTime: appointments.endTime,
+          status: appointments.status,
+          notes: appointments.notes,
+          createdAt: appointments.createdAt,
+          dentistFirstName: dentists.firstName,
+          dentistLastName: dentists.lastName,
+          patientPhone: patients.phone,
+        })
+        .from(appointments)
+        .innerJoin(dentists, eq(appointments.dentistId, dentists.id))
+        .innerJoin(patients, eq(appointments.patientId, patients.id))
+        .where(eq(appointments.id, appointmentId))
+        .get()
+
+      if (!appt) {
+        throw new Error('Nie znaleziono wizyty.')
+      }
+
+      if (appt.patientPhone !== patientPhone) {
+        throw new Error('Ta wizyta nie należy do tego pacjenta.')
+      }
+
+      if (appt.status !== 'SCHEDULED') {
+        throw new Error('Ta wizyta nie może być przełożona.')
+      }
+
+      // Step 2: Cancel the old appointment first so it doesn't interfere with conflict detection
+      tx.update(appointments)
+        .set({ status: 'CANCELLED' })
+        .where(eq(appointments.id, appointmentId))
+        .run()
+
+      // Step 3: Check for conflicts at the new slot
+      // (old appointment is now CANCELLED so it won't appear as a conflict)
+      const newEndTime = new Date(newStartTime.getTime() + durationMinutes * 60 * 1000)
+
+      const conflict = tx
+        .select()
+        .from(appointments)
+        .where(
+          and(
+            eq(appointments.dentistId, newDentistId),
+            eq(appointments.status, 'SCHEDULED'),
+            lt(appointments.startTime, newEndTime),
+            gt(appointments.endTime, newStartTime),
+          ),
+        )
+        .get()
+
+      if (conflict) {
+        // Transaction will roll back the cancellation above — old appointment restored
+        throw new Error('Ten termin jest już zajęty.')
+      }
+
+      // Step 4: Look up the new dentist
+      const newDentist = tx
+        .select()
+        .from(dentists)
+        .where(eq(dentists.id, newDentistId))
+        .get()
+
+      if (!newDentist) {
+        throw new Error('Nie znaleziono lekarza.')
+      }
+
+      // Step 5: Book the new appointment
+      const newId = createId()
+
+      tx.insert(appointments)
+        .values({
+          id: newId,
+          patientId: appt.patientId,
+          dentistId: newDentistId,
+          startTime: newStartTime,
+          endTime: newEndTime,
+          status: 'SCHEDULED',
+          notes: notes ?? null,
+          createdAt: new Date(),
+        })
+        .run()
+
+      logger.info(
+        { oldAppointmentId: appointmentId, newAppointmentId: newId, newDentistId, newStartTime },
+        'Appointment rescheduled',
+      )
+
+      const cancelled: AppointmentRecord = {
+        id: appt.id,
+        patientId: appt.patientId,
+        dentistId: appt.dentistId,
+        dentistName: `${appt.dentistFirstName} ${appt.dentistLastName}`,
+        startTime: appt.startTime,
+        endTime: appt.endTime,
+        status: 'CANCELLED',
+        notes: appt.notes,
+        createdAt: appt.createdAt,
+      }
+
+      const booked: AppointmentRecord = {
+        id: newId,
+        patientId: appt.patientId,
+        dentistId: newDentistId,
+        dentistName: `${newDentist.firstName} ${newDentist.lastName}`,
+        startTime: newStartTime,
+        endTime: newEndTime,
+        status: 'SCHEDULED',
+        notes: notes ?? null,
+        createdAt: new Date(),
+      }
+
+      return { cancelled, booked }
+    })
   }
 
   getPatientAppointments(phone: string): AppointmentRecord[] {

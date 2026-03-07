@@ -1,6 +1,7 @@
 import { env } from './config/env'
 import http from 'http'
 import type { Socket } from 'net'
+import twilio from 'twilio'
 import { app } from './server'
 import { createStreamHandler } from './telephony/stream.handler'
 import { DeepgramSTTService } from './stt/deepgram.service'
@@ -28,8 +29,24 @@ const ttsService = new ElevenLabsTTSService()
 const appointmentRepo = new AppointmentRepository()
 const aiAgent = new DentalAIAgent(appointmentRepo)
 
+// Build a hangUpCall function for Twilio mode using the REST API.
+// In local mode this is left undefined; the stream handler closes the WebSocket directly.
+const hangUpCall =
+  env.INPUT_MODE === 'twilio'
+    ? async (callSid: string): Promise<void> => {
+        const twilioClient = twilio(env.TWILIO_ACCOUNT_SID, env.TWILIO_AUTH_TOKEN)
+        await twilioClient.calls(callSid).update({ status: 'completed' })
+        logger.info({ callSid }, 'Call terminated via Twilio REST API')
+      }
+    : undefined
+
 // Wire WebSocket upgrade handler for Twilio media streams
-const cleanupWebSockets = createStreamHandler(httpServer, { sttService, ttsService, aiAgent })
+const cleanupWebSockets = createStreamHandler(httpServer, {
+  sttService,
+  ttsService,
+  aiAgent,
+  hangUpCall,
+})
 
 httpServer.listen(env.PORT, () => {
   logger.info(`Server running on http://localhost:${env.PORT}`)

@@ -13,6 +13,8 @@ export interface ConversationSession {
   isActive: boolean
   startedAt: Date
   bargeInCount: number
+  /** Set to true by the hangUp tool when the AI decides the call should end. */
+  shouldHangUp: boolean
 }
 
 export class SessionManager {
@@ -31,6 +33,7 @@ export class SessionManager {
       isActive: true,
       startedAt: new Date(),
       bargeInCount: 0,
+      shouldHangUp: false,
     }
 
     this.sessions.set(callSid, session)

@@ -57,7 +57,7 @@ export class DentalAIAgent implements IAIAgent {
         5,
       );
 
-      const tools = buildTools(this.repo, session.callerPhone);
+      const tools = buildTools(this.repo, session.callerPhone, session);
 
       const result = await generateText({
         model: this.model,

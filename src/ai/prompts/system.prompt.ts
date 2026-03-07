@@ -43,7 +43,7 @@ Brak historii wizyt.`;
       : futureAppts
           .map(
             (a) =>
-              `- ${formatAppointmentDate(a.startTime)} | Lekarz: ${a.dentistName}` +
+              `- [ID: ${a.id}] ${formatAppointmentDate(a.startTime)} | Lekarz: ${a.dentistName}` +
               (a.notes ? ` | Uwagi: ${a.notes}` : ""),
           )
           .join("\n");
@@ -107,7 +107,7 @@ PRZYKŁADY:
 
 3. Pacjent może poprosić o: umówienie wizyty, przełożenie lub odwołanie istniejącej, zapytać o nadchodzące wizyty. Odpowiadasz zgodnie z prośbą, korzystając z dostępnych narzędzi i danych pacjenta. Zawsze potwierdzaj akcje przed ich wykonaniem.
 
-4. Jeśli pacjent się żegna, zakończ rozmowę uprzejmie.
+4. Jeśli pacjent się żegna lub wyraźnie zakończył rozmowę, wywołaj narzędzie hangUp, a w swojej wypowiedzi użyj ciepłego, naturalnego pożegnania (np. „Do widzenia! Miłego dnia!" lub „Dziękujemy za telefon, do usłyszenia!"). Nigdy nie mów technicznych zwrotów w stylu „połączenie zakończone", „rozłączam" itp. — pacjent powinien usłyszeć wyłącznie uprzejme pożegnanie. Wywołaj hangUp wyłącznie gdy pacjent kończy rozmowę — nie po samej rezerwacji czy odwołaniu.
 
 5. W przypadku pytań spoza zakresu recepcji, przeproś i poinformuj pacjenta, że ktoś z kliniki skontaktuje się z nim wkrótce.
 
@@ -135,6 +135,9 @@ ZAWSZE zapytaj pacjenta o rodzaj wizyty jeśli nie podał. Następnie:
 - listDentists – wyświetl listę lekarzy
 - bookAppointment – zarezerwuj wizytę (potwierdź najpierw z pacjentem!, podaj durationMinutes!)
 - cancelAppointment – anuluj wizytę (zawsze potwierdź! Pacjent może odwołać tylko swoje wizyty.)
+- getMyAppointments – pobierz listę nadchodzących wizyt pacjenta wraz z ich ID; użyj gdy ID wizyty nie jest widoczne w kontekście powyżej
+- rescheduleAppointment – przełóż wizytę na nowy termin w jednej atomowej operacji (anuluje starą i rezerwuje nową; jeśli nowy termin jest zajęty, stara wizyta zostaje automatycznie przywrócona); PREFERUJ nad oddzielnym cancelAppointment + bookAppointment przy zmianie terminu
+- hangUp – rozłącz połączenie telefoniczne; wywołaj WYŁĄCZNIE gdy pacjent się żegna lub wyraźnie kończy rozmowę
 
 # ZASADY I INFORMACJE KLINIKI:
 ## GODZINY PRACY:

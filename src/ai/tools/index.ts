@@ -1,9 +1,14 @@
 import { tool } from "ai";
 import { z } from "zod";
 import type { AppointmentRepository } from "../../appointments/appointment.repository";
+import type { ConversationSession } from "../session.manager";
 import { logger } from "../../utils/logger";
 
-export function buildTools(repo: AppointmentRepository, callerPhone: string) {
+export function buildTools(
+  repo: AppointmentRepository,
+  callerPhone: string,
+  session: ConversationSession,
+) {
   return {
     // identifyPatient: tool({
     //   description: 'Look up patient record by phone number',
@@ -176,30 +181,111 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
       },
     }),
 
-    // getPatientAppointments: tool({
-    //   description: "List the patient's upcoming scheduled appointments",
-    //   inputSchema: z.object({
-    //     phone: z.string().describe("Patient phone number"),
-    //   }),
-    //   execute: async ({ phone }) => {
-    //     const appts = repo.getPatientAppointments(phone);
+    hangUp: tool({
+      description:
+        "End the phone call. Call this tool when the patient has said goodbye or clearly indicated " +
+        "the conversation is finished. " +
+        "Do NOT call this after a booking or cancellation unless the patient explicitly says goodbye. " +
+        "IMPORTANT: your spoken response MUST be a warm, natural farewell (e.g. 'Do widzenia! Miłego dnia!') — " +
+        "never say technical phrases like 'połączenie zakończone' or 'rozłączam'.",
+      inputSchema: z.object({}),
+      execute: async () => {
+        session.shouldHangUp = true;
+        logger.info(
+          { callSid: session.callSid },
+          "AI requested hang-up — will terminate call after farewell TTS completes",
+        );
+        // Return an internal system note only — the AI must generate the spoken farewell itself.
+        return { scheduled: true };
+      },
+    }),
 
-    //     if (appts.length === 0) {
-    //       return { found: false, message: "Brak zaplanowanych wizyt" };
-    //     }
+    getMyAppointments: tool({
+      description:
+        "List the caller's upcoming scheduled appointments with their IDs. " +
+        "Use this to retrieve appointment IDs when the patient wants to cancel or reschedule " +
+        "and the ID is not already available from the system prompt context.",
+      inputSchema: z.object({}),
+      execute: async () => {
+        const appts = repo.getPatientAppointments(callerPhone);
 
-    //     return {
-    //       found: true,
-    //       count: appts.length,
-    //       appointments: appts.map((a) => ({
-    //         id: a.id,
-    //         dentistName: a.dentistName,
-    //         startTime: a.startTime.toISOString(),
-    //         endTime: a.endTime.toISOString(),
-    //         notes: a.notes,
-    //       })),
-    //     };
-    //   },
-    // }),
+        if (appts.length === 0) {
+          return { found: false, message: "Brak zaplanowanych wizyt" };
+        }
+
+        return {
+          found: true,
+          count: appts.length,
+          appointments: appts.map((a) => ({
+            id: a.id,
+            dentistName: a.dentistName,
+            startTime: a.startTime.toISOString(),
+            endTime: a.endTime.toISOString(),
+            notes: a.notes,
+          })),
+        };
+      },
+    }),
+
+    rescheduleAppointment: tool({
+      description:
+        "Atomically cancel an existing appointment and book a new one in a single operation. " +
+        "Prefer this over separate cancelAppointment + bookAppointment calls — if the new slot " +
+        "is already taken the old appointment is automatically restored, so the patient is never " +
+        "left without an appointment. Always confirm the new date/time with the patient before calling this tool.",
+      inputSchema: z.object({
+        appointmentId: z
+          .string()
+          .describe("ID of the existing appointment to reschedule"),
+        newSlotStart: z
+          .string()
+          .describe("ISO 8601 datetime of the new appointment start"),
+        newDentistId: z
+          .string()
+          .describe("ID of the dentist for the new appointment"),
+        durationMinutes: z
+          .union([z.literal(30), z.literal(60), z.literal(90)])
+          .describe(
+            "Visit duration in minutes. Must match the durationMinutes used in checkAvailableSlots for the selected slot.",
+          ),
+        notes: z.string().optional().describe("Optional notes about the visit"),
+      }),
+      execute: async ({
+        appointmentId,
+        newSlotStart,
+        newDentistId,
+        durationMinutes,
+        notes,
+      }) => {
+        try {
+          const result = repo.rescheduleAppointment(
+            appointmentId,
+            callerPhone,
+            newDentistId,
+            new Date(newSlotStart),
+            durationMinutes,
+            notes,
+          );
+
+          return {
+            success: true,
+            cancelled: {
+              dentistName: result.cancelled.dentistName,
+              startTime: result.cancelled.startTime.toISOString(),
+            },
+            booked: {
+              appointmentId: result.booked.id,
+              dentistName: result.booked.dentistName,
+              startTime: result.booked.startTime.toISOString(),
+              endTime: result.booked.endTime.toISOString(),
+              durationMinutes,
+            },
+          };
+        } catch (error: any) {
+          logger.error({ error }, "Failed to reschedule appointment");
+          return { success: false, error: error.message };
+        }
+      },
+    }),
   };
 }

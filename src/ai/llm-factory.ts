@@ -6,5 +6,7 @@ export function createLLMModel(): LanguageModelV3 {
   const openrouter = createOpenRouter({
     apiKey: env.OPENROUTER_API_KEY,
   });
-  return openrouter(env.LLM_MODEL, { provider: { sort: "latency" } });
+  return openrouter(env.LLM_MODEL, {
+    provider: { sort: "latency" },
+  });
 }

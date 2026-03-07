@@ -57,6 +57,16 @@ type TwilioMessage =
 /** How long (ms) the bot waits in LISTENING with no user speech before prompting them. */
 const SILENCE_TIMEOUT_MS = 10_000
 
+/**
+ * Grace period (ms) between the farewell audio mark echo and the actual hang-up call.
+ *
+ * The mark echoes back when the *software* audio queue drains, not when the hardware
+ * DAC has finished playing. CoreAudio + Bluetooth A2DP can buffer 80–200 ms of audio,
+ * and PSTN networks add further transit delay. Without this delay the tail of the
+ * farewell message is cut before it reaches the caller's ear.
+ */
+const HANG_UP_GRACE_MS = 1_500
+
 const sessionManager = new SessionManager()
 
 function annotateInterruptedResponse(
@@ -79,6 +89,12 @@ export interface StreamHandlerDeps {
   sttService: ISTTService
   ttsService: ITTSService
   aiAgent: IAIAgent
+  /**
+   * Terminates the active call via the telephony provider's REST API.
+   * Optional — only provided in Twilio mode. Omitted in local test mode,
+   * where the WebSocket is closed directly instead.
+   */
+  hangUpCall?: (callSid: string) => Promise<void>
 }
 
 export function createStreamHandler(
@@ -175,6 +191,8 @@ export function createStreamHandler(
               if (bargedIn && streamSid) {
                 pendingMarkName = null
                 onMarkReceived = null
+                // Patient interrupted — reset hang-up intent so the AI re-evaluates
+                session.shouldHangUp = false
                 if (ws.readyState === ws.OPEN) {
                   ws.send(JSON.stringify(bargeInManager.getTwilioClearMessage(streamSid)))
                   logger.info({ callSid, transcript }, 'Barge-in via interim transcript')
@@ -253,11 +271,38 @@ export function createStreamHandler(
                   pendingMarkName = markName
                   onMarkReceived = () => {
                     bargeInManager.setState('LISTENING')
-                    startSilenceTimer()
                     logger.info(
                       { callSid, turnMs },
                       'Audio playback complete — back to LISTENING',
                     )
+
+                    // If the AI requested a hang-up, terminate the call now that the
+                    // farewell audio has finished playing. A grace period is applied so
+                    // the hardware DAC and any Bluetooth / PSTN buffers have time to
+                    // drain before the connection is torn down.
+                    if (session.shouldHangUp) {
+                      session.shouldHangUp = false
+                      logger.info(
+                        { callSid, graceMs: HANG_UP_GRACE_MS },
+                        'Hang-up requested by AI — waiting for audio buffers to drain',
+                      )
+                      setTimeout(() => {
+                        logger.info({ callSid }, 'Grace period elapsed — terminating call')
+                        if (isLocal) {
+                          ws.close(1000, 'Conversation ended by AI')
+                        } else if (callSid && deps.hangUpCall) {
+                          deps.hangUpCall(callSid).catch((err) =>
+                            logger.error(
+                              { err, callSid },
+                              'Failed to hang up call via Twilio REST API',
+                            ),
+                          )
+                        }
+                      }, HANG_UP_GRACE_MS)
+                      return
+                    }
+
+                    startSilenceTimer()
                     const buffered = bargeInManager.consumeBufferedTranscript()
                     if (buffered && buffered.trim()) {
                       setImmediate(() => {

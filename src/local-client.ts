@@ -9,6 +9,22 @@ const SERVER_URL = process.env.LOCAL_SERVER_URL || 'ws://localhost:3000/local/st
 const CALLER_PHONE = process.env.LOCAL_CALLER_PHONE || '+48000000000'
 const FRAME_SIZE = 160 // Twilio sends 20ms chunks (8000Hz * 0.02s)
 
+// Which AVFoundation audio input device to capture from.
+// Run `ffmpeg -f avfoundation -list_devices true -i ""` to list all devices.
+// Use the numeric index OR the exact device name shown in the list.
+// Example: MIC_DEVICE="Built-in Microphone"  or  MIC_DEVICE=1
+const MIC_DEVICE = process.env.MIC_DEVICE ?? '0'
+
+// Output sample rate for the speaker.
+// 48000 Hz keeps Bluetooth headphones in A2DP (high-quality stereo) mode.
+// At 8000 Hz CoreAudio may trigger an HSP/HFP profile switch which causes
+// gibberish/crackling at the start of each audio chunk.
+const SPEAKER_SAMPLE_RATE = 48000
+const UPSAMPLE_FACTOR = SPEAKER_SAMPLE_RATE / 8000 // 6 — integer, no rounding needed
+
+// 20 ms of silence at the speaker sample rate: 48000 * 0.02s * 2ch * 2 bytes
+const SILENCE_BUFFER_SIZE = SPEAKER_SAMPLE_RATE * 0.02 * 2 * 2 // 3840 bytes
+
 // IDs
 const createId = () => Math.random().toString(36).substring(2, 15)
 const callSid = `local-${createId()}`
@@ -32,9 +48,8 @@ class AudioPlayer {
   private audioQueue: Buffer[] = []
   private isPlaying = false
 
-  // Create a silence buffer (20ms of silence) upfront to reuse
-  // 160 samples * 2 channels * 2 bytes = 640 bytes
-  private silenceBuffer = Buffer.alloc(640, 0)
+  // Silence buffer for the configured speaker rate (20 ms of stereo 16-bit silence)
+  private silenceBuffer = Buffer.alloc(SILENCE_BUFFER_SIZE, 0)
 
   // Mark protocol support
   private pendingMark: string | null = null
@@ -73,11 +88,12 @@ class AudioPlayer {
   private initSpeaker() {
     if (this.speaker) return
 
-    // Force Stereo (2 channels) to fix Mac CoreAudio issues
+    // Use the native Bluetooth A2DP sample rate (48000 Hz) to avoid CoreAudio
+    // triggering an HSP/HFP profile switch, which causes gibberish on headphones.
     this.speaker = new Speaker({
       channels: 2,
       bitDepth: 16,
-      sampleRate: 8000,
+      sampleRate: SPEAKER_SAMPLE_RATE,
     })
 
     this.speaker.on('close', () => {
@@ -99,16 +115,25 @@ class AudioPlayer {
   }
 
   public addMulawChunk(mulawChunk: Buffer) {
-    // 1. Decode Mulaw -> 16-bit PCM
+    // 1. Decode µ-law -> 16-bit PCM (8000 Hz mono)
     const pcmSamples = mulaw.decode(mulawChunk)
 
-    // 2. Convert to Stereo Buffer (Duplicate Mono to L/R)
-    const pcmBuffer = Buffer.alloc(pcmSamples.length * 2 * 2)
+    // 2. Upsample 8000 Hz -> SPEAKER_SAMPLE_RATE (e.g. 48000 Hz, factor 6)
+    //    using linear interpolation, and duplicate mono -> stereo (L + R).
+    //    Output size: nSamples * UPSAMPLE_FACTOR * 2 channels * 2 bytes/sample
+    const pcmBuffer = Buffer.alloc(pcmSamples.length * UPSAMPLE_FACTOR * 4)
+    let offset = 0
 
     for (let i = 0; i < pcmSamples.length; i++) {
-      const sample = pcmSamples[i]
-      pcmBuffer.writeInt16LE(sample, i * 4)     // Left
-      pcmBuffer.writeInt16LE(sample, i * 4 + 2) // Right
+      const curr = pcmSamples[i]
+      const next = i + 1 < pcmSamples.length ? pcmSamples[i + 1] : curr
+
+      for (let j = 0; j < UPSAMPLE_FACTOR; j++) {
+        const sample = Math.round(curr + (next - curr) * (j / UPSAMPLE_FACTOR))
+        pcmBuffer.writeInt16LE(sample, offset)      // Left
+        pcmBuffer.writeInt16LE(sample, offset + 2)  // Right
+        offset += 4
+      }
     }
 
     // 3. Add to queue
@@ -116,7 +141,7 @@ class AudioPlayer {
 
     // 4. Ensure loop is running
     if (!this.isPlaying) {
-        this.playLoop()
+      this.playLoop()
     }
   }
 
@@ -177,12 +202,17 @@ const player = new AudioPlayer()
 function startMicCapture(): void {
   if (recProcess) return
 
-  // Note: On Mac, standard '0' index is usually the built-in mic.
+  // MIC_DEVICE selects the AVFoundation audio input device (index or exact name).
+  // Run `ffmpeg -f avfoundation -list_devices true -i ""` to see all devices.
+  // When Bluetooth headphones are connected the device indices shift — use the
+  // name "Built-in Microphone" (or set MIC_DEVICE in your .env) to pin the source.
+  console.log(`[mic] Using input device: ${MIC_DEVICE}`)
+
   recProcess = spawn(
     'ffmpeg',
     [
       '-f', 'avfoundation',
-      '-i', 'none:0',
+      '-i', `none:${MIC_DEVICE}`,
       '-ar', '8000',
       '-ac', '1',
       '-acodec', 'pcm_mulaw',
@@ -293,7 +323,10 @@ function connect(): void {
 
 // --- Init ---
 try { execSync('which ffmpeg', { stdio: 'ignore' }) } catch { process.exit(1) }
-console.log('=== AI Voice Client (Fixed Playback) ===')
+console.log('=== AI Voice Client ===')
+console.log(`  Mic device   : ${MIC_DEVICE}  (set MIC_DEVICE env to change)`)
+console.log(`  Speaker rate : ${SPEAKER_SAMPLE_RATE} Hz`)
+console.log('  Tip: run `ffmpeg -f avfoundation -list_devices true -i ""` to list mic devices')
 connect()
 
 process.on('SIGINT', () => { cleanup(); process.exit(0) })
