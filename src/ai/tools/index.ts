@@ -43,7 +43,7 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
 
     checkAvailableSlots: tool({
       description:
-        "Find available appointment slots. Can filter by date, dentist, and preferred time of day.",
+        "Find available appointment slots. Always pass durationMinutes based on the visit type determined from the conversation.",
       inputSchema: z.object({
         date: z
           .string()
@@ -61,10 +61,15 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
           .describe(
             "morning = 09:00-12:00, afternoon = 12:00-17:00, any = all slots",
           ),
+        durationMinutes: z
+          .union([z.literal(30), z.literal(60), z.literal(90)])
+          .describe(
+            "Visit duration in minutes: 30 for first visit/review/consultation, 60 for standard treatment/hygiene, 90 for extended treatment. Must be determined from conversation before calling this tool.",
+          ),
       }),
-      execute: async ({ date, dentistId, preferredTime }) => {
+      execute: async ({ date, dentistId, preferredTime, durationMinutes }) => {
         const targetDate = date ? new Date(date) : new Date();
-        let slots = repo.getAvailableSlots(targetDate, dentistId);
+        let slots = repo.getAvailableSlots(targetDate, dentistId, durationMinutes);
 
         if (preferredTime === "morning") {
           slots = slots.filter((s) => s.startTime.getHours() < 12);
@@ -82,6 +87,7 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
         return {
           available: true,
           count: slots.length,
+          durationMinutes,
           slots: slots.map((s) => ({
             startTime: s.startTime.toISOString(),
             endTime: s.endTime.toISOString(),
@@ -94,7 +100,7 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
 
     bookAppointment: tool({
       description:
-        "Book a new appointment for a patient. Always confirm with the patient before calling this tool.",
+        "Book a new appointment for a patient. Always confirm with the patient before calling this tool. Use the same durationMinutes that was used in checkAvailableSlots.",
       inputSchema: z.object({
         patientFirstName: z.string().describe("Patient first name"),
         patientLastName: z.string().optional().describe("Patient last name"),
@@ -102,6 +108,11 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
           .string()
           .describe("ISO 8601 datetime of the appointment start"),
         dentistId: z.string().describe("ID of the dentist"),
+        durationMinutes: z
+          .union([z.literal(30), z.literal(60), z.literal(90)])
+          .describe(
+            "Visit duration in minutes. Must match the durationMinutes used in checkAvailableSlots for the selected slot.",
+          ),
         notes: z.string().optional().describe("Optional notes about the visit"),
       }),
       execute: async ({
@@ -109,9 +120,11 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
         patientLastName,
         slotStart,
         dentistId,
+        durationMinutes,
         notes,
       }) => {
         try {
+          // callerPhone comes from the server-side session closure — AI cannot override it
           const patient = repo.findOrCreatePatient(
             callerPhone,
             patientFirstName,
@@ -123,6 +136,7 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
             patient.id,
             dentistId,
             startTime,
+            durationMinutes,
             notes,
           );
 
@@ -132,6 +146,7 @@ export function buildTools(repo: AppointmentRepository, callerPhone: string) {
             dentistName: appointment.dentistName,
             startTime: appointment.startTime.toISOString(),
             endTime: appointment.endTime.toISOString(),
+            durationMinutes,
           };
         } catch (error: any) {
           logger.error({ error }, "Failed to book appointment");

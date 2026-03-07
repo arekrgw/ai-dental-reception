@@ -331,6 +331,51 @@ export function createStreamHandler(
 
           sttStream = sttService.createStream(sttCallbacks)
 
+          // Play welcome greeting immediately after stream starts.
+          // Uses setImmediate so the 'start' handler returns first (allowing the WebSocket
+          // to fully initialise before we try to send audio back).
+          setImmediate(async () => {
+            if (!streamSid || ws.readyState !== ws.OPEN) return
+
+            const welcomeText = aiAgent.buildWelcomeMessage(callerPhone)
+            logger.info({ callSid, welcomeText }, 'Playing welcome greeting')
+
+            const abortController = bargeInManager.startSpeaking(welcomeText, () => {
+              logger.info({ callSid }, 'Welcome greeting interrupted by barge-in')
+            })
+
+            try {
+              await ttsService.streamToTwilio(
+                welcomeText,
+                ws,
+                streamSid,
+                abortController.signal,
+              )
+
+              if (!abortController.signal.aborted && streamSid) {
+                // Use the mark mechanism to know when audio has finished playing
+                const markName = `welcome_end_${Date.now()}`
+                pendingMarkName = markName
+                onMarkReceived = () => {
+                  bargeInManager.setState('LISTENING')
+                  startSilenceTimer()
+                  logger.info({ callSid }, 'Welcome greeting complete — LISTENING')
+                }
+                ws.send(
+                  JSON.stringify({ event: 'mark', streamSid, mark: { name: markName } }),
+                )
+              } else {
+                // Barge-in already occurred during greeting
+                bargeInManager.setState('LISTENING')
+                startSilenceTimer()
+              }
+            } catch (err) {
+              logger.error({ err, callSid }, 'Welcome TTS failed — recovering to LISTENING')
+              bargeInManager.setState('LISTENING')
+              startSilenceTimer()
+            }
+          })
+
           break
         }
 

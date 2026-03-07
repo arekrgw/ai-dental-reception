@@ -1,4 +1,4 @@
-import { eq, and, gte, lt, asc } from 'drizzle-orm'
+import { eq, and, gte, lt, gt, or, asc, desc } from 'drizzle-orm'
 import { createId } from '@paralleldrive/cuid2'
 import { db } from '../db/client'
 import {
@@ -93,6 +93,7 @@ export class AppointmentRepository {
   getAvailableSlots(
     date: Date,
     dentistId?: string,
+    durationMinutes: number = SLOT_DURATION_MINUTES,
   ): Slot[] {
     // Get day of week: JS Sunday=0, we use Monday=1...Friday=5
     const jsDay = date.getDay()
@@ -101,7 +102,7 @@ export class AppointmentRepository {
     if (dayOfWeek > 5) return [] // weekend
 
     // Get dentists and their working hours for this day
-    let whQuery = db
+    const whQuery = db
       .select({
         dentistId: workingHours.dentistId,
         startTime: workingHours.startTime,
@@ -129,7 +130,7 @@ export class AppointmentRepository {
     const endOfDay = new Date(date)
     endOfDay.setHours(23, 59, 59, 999)
 
-    // Get all booked appointments for this date
+    // Get all booked appointments for this date (fetch with endTime for overlap detection)
     const booked = db
       .select({
         dentistId: appointments.dentistId,
@@ -146,12 +147,19 @@ export class AppointmentRepository {
       )
       .all()
 
-    const bookedSet = new Set(
-      booked.map((a) => `${a.dentistId}-${a.startTime.getTime()}`),
-    )
+    // Build per-dentist booked intervals for overlap checking
+    const bookedByDentist = new Map<string, Array<{ start: number; end: number }>>()
+    for (const a of booked) {
+      if (!bookedByDentist.has(a.dentistId)) bookedByDentist.set(a.dentistId, [])
+      bookedByDentist.get(a.dentistId)!.push({
+        start: a.startTime.getTime(),
+        end: a.endTime.getTime(),
+      })
+    }
 
     const slots: Slot[] = []
     const now = new Date()
+    const durationMs = durationMinutes * 60 * 1000
 
     for (const wh of whQuery) {
       const [startHour, startMin] = wh.startTime.split(':').map(Number)
@@ -163,12 +171,20 @@ export class AppointmentRepository {
       const dayEnd = new Date(date)
       dayEnd.setHours(endHour, endMin, 0, 0)
 
-      while (slotStart.getTime() + SLOT_DURATION_MINUTES * 60 * 1000 <= dayEnd.getTime()) {
-        const slotEnd = new Date(slotStart.getTime() + SLOT_DURATION_MINUTES * 60 * 1000)
-        const key = `${wh.dentistId}-${slotStart.getTime()}`
+      const dentistBooked = bookedByDentist.get(wh.dentistId) ?? []
 
-        // Skip past slots and booked slots
-        if (slotStart > now && !bookedSet.has(key)) {
+      // Iterate grid in base SLOT_DURATION_MINUTES increments
+      while (slotStart.getTime() + durationMs <= dayEnd.getTime()) {
+        const slotEnd = new Date(slotStart.getTime() + durationMs)
+        const startMs = slotStart.getTime()
+        const endMs = slotEnd.getTime()
+
+        // Check overlap: existing booking overlaps if its start < newEnd AND its end > newStart
+        const hasOverlap = dentistBooked.some(
+          (b) => b.start < endMs && b.end > startMs,
+        )
+
+        if (slotStart > now && !hasOverlap) {
           slots.push({
             startTime: new Date(slotStart),
             endTime: new Date(slotEnd),
@@ -188,19 +204,22 @@ export class AppointmentRepository {
     patientId: string,
     dentistId: string,
     startTime: Date,
+    durationMinutes: number = SLOT_DURATION_MINUTES,
     notes?: string,
   ): AppointmentRecord {
-    const endTime = new Date(startTime.getTime() + SLOT_DURATION_MINUTES * 60 * 1000)
+    const endTime = new Date(startTime.getTime() + durationMinutes * 60 * 1000)
 
-    // Verify slot is still available
+    // Verify slot is still available — check for ANY overlapping appointment
+    // (existing.startTime < newEnd AND existing.endTime > newStart)
     const conflict = db
       .select()
       .from(appointments)
       .where(
         and(
           eq(appointments.dentistId, dentistId),
-          eq(appointments.startTime, startTime),
           eq(appointments.status, 'SCHEDULED'),
+          lt(appointments.startTime, endTime),
+          gt(appointments.endTime, startTime),
         ),
       )
       .get()
@@ -326,6 +345,53 @@ export class AppointmentRepository {
         ),
       )
       .orderBy(asc(appointments.startTime))
+      .all()
+      .map((row) => ({
+        id: row.id,
+        patientId: row.patientId,
+        dentistId: row.dentistId,
+        dentistName: `${row.dentistFirstName} ${row.dentistLastName}`,
+        startTime: row.startTime,
+        endTime: row.endTime,
+        status: row.status,
+        notes: row.notes,
+        createdAt: row.createdAt,
+      }))
+  }
+
+  getPatientHistoricalAppointments(phone: string, limit: number): AppointmentRecord[] {
+    const patient = this.findPatientByPhone(phone)
+    if (!patient) return []
+
+    const now = new Date()
+
+    return db
+      .select({
+        id: appointments.id,
+        patientId: appointments.patientId,
+        dentistId: appointments.dentistId,
+        dentistFirstName: dentists.firstName,
+        dentistLastName: dentists.lastName,
+        startTime: appointments.startTime,
+        endTime: appointments.endTime,
+        status: appointments.status,
+        notes: appointments.notes,
+        createdAt: appointments.createdAt,
+      })
+      .from(appointments)
+      .innerJoin(dentists, eq(appointments.dentistId, dentists.id))
+      .where(
+        and(
+          eq(appointments.patientId, patient.id),
+          lt(appointments.startTime, now),
+          or(
+            eq(appointments.status, 'COMPLETED'),
+            eq(appointments.status, 'CANCELLED'),
+          ),
+        ),
+      )
+      .orderBy(desc(appointments.startTime))
+      .limit(limit)
       .all()
       .map((row) => ({
         id: row.id,

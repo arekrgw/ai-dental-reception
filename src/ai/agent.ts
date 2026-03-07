@@ -12,12 +12,21 @@ export interface IAIAgent {
     session: ConversationSession,
     transcript: string,
   ): Promise<string>;
+  buildWelcomeMessage(callerPhone: string): string;
 }
 
 export class DentalAIAgent implements IAIAgent {
   private readonly model = createLLMModel();
 
   constructor(private readonly repo: AppointmentRepository) {}
+
+  buildWelcomeMessage(callerPhone: string): string {
+    const patient = this.repo.findPatientByPhone(callerPhone);
+    if (patient?.firstName) {
+      return `Dzień dobry ${patient.firstName}, tu klinika Uśmiech, w czym mogę pomóc?`;
+    }
+    return `Dzień dobry, tu klinika Uśmiech, w czym mogę pomóc?`;
+  }
 
   async processTranscript(
     session: ConversationSession,
@@ -40,11 +49,19 @@ export class DentalAIAgent implements IAIAgent {
     });
 
     try {
+      // Fetch up-to-date patient context from DB (keyed by server-controlled callerPhone)
+      const patient = this.repo.findPatientByPhone(session.callerPhone);
+      const futureAppts = this.repo.getPatientAppointments(session.callerPhone);
+      const historyAppts = this.repo.getPatientHistoricalAppointments(
+        session.callerPhone,
+        5,
+      );
+
       const tools = buildTools(this.repo, session.callerPhone);
 
       const result = await generateText({
         model: this.model,
-        system: buildSystemPrompt(session.callerPhone),
+        system: buildSystemPrompt(patient ?? null, futureAppts, historyAppts),
         messages: session.messageHistory as ModelMessage[],
         tools,
         stopWhen: stepCountIs(5),
